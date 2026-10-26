@@ -9,6 +9,7 @@
 # 8787 与 8788 不对外开放。
 # 公网 IP 的 80 端口把 /v1/ 与 /healthz 转到 127.0.0.1:8787。
 # 配置了域名且已有 TLS 证书时，443 做同样的转发。
+# 进程健康后必须 registerProvider 与 registerOffering。链上读回该提供商后启动才算完成。
 
 set -euo pipefail
 
@@ -1110,12 +1111,77 @@ publish_public() {
     fi
 }
 
+profile_id() {
+    if [[ -n "$PROFILE_ID" ]]; then
+        printf '%s\n' "$PROFILE_ID"
+        return 0
+    fi
+    if [[ -n "$TIER" && "$TIER" != default ]]; then
+        printf '%s\n' "$TIER"
+        return 0
+    fi
+    printf '%s\n' "$PROVIDER"
+}
+
+provider_endpoint() {
+    apply_public_env
+    if [[ -z "$PUBLIC_IP" ]]; then
+        PUBLIC_IP=$(detect_public_ip || true)
+    fi
+    PUBLIC_IP=$(printf '%s' "$PUBLIC_IP" | tr -d '[:space:]')
+    PUBLIC_HOST=$(normalize_host "$PUBLIC_HOST")
+    valid_public_ip "$PUBLIC_IP" || return 1
+    TLS_CERT=""
+    TLS_KEY=""
+    if [[ -n "$PUBLIC_HOST" ]] && valid_host "$PUBLIC_HOST" && tls_for_host; then
+        printf 'https://%s\n' "$PUBLIC_HOST"
+        return 0
+    fi
+    if [[ -n "$PUBLIC_HOST" ]] && valid_host "$PUBLIC_HOST"; then
+        printf 'http://%s\n' "$PUBLIC_HOST"
+        return 0
+    fi
+    printf 'http://%s\n' "$PUBLIC_IP"
+}
+
+register_on_chain() {
+    local endpoint agent pid model raw
+    endpoint=$(provider_endpoint) || {
+        log "没有可对外登记的 Gateway 地址"
+        return 1
+    }
+    agent=$(ai_bin pantanal-node-agent) || {
+        log "未安装 pantanal-node-agent"
+        return 1
+    }
+    pid=$(profile_id)
+    PROFILE_ID=$pid
+    log "登记 AI 提供商 ${endpoint}"
+    "$agent" -cmd register -rpc "$RPC_URL" -public-url "$endpoint" \
+        -worker-key-file "$SEALER_KEY_FILE" -passphrase-file "$PASS_FILE" \
+        -profile-id "$pid" \
+        -price-in 1000000000000000 -price-out 2000000000000000 || return 1
+    local models=()
+    IFS=',' read -ra models <<< "$MODELS"
+    for raw in "${models[@]}"; do
+        model=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        [[ -n "$model" ]] || continue
+        "$agent" -cmd register-offering -rpc "$RPC_URL" -model "$model" \
+            -profile-id "$pid" -tier "$TIER" \
+            -worker-key-file "$SEALER_KEY_FILE" -passphrase-file "$PASS_FILE" \
+            -price-in 1000000000000000 -price-out 2000000000000000 || return 1
+    done
+    log "链上已登记 AI 提供商 ${endpoint}"
+}
+
 launch_ai() {
     write_node_secret || return 1
     log "节点地址: ${NODE_ADDRESS}"
+    PROFILE_ID=$(profile_id)
     store_profile
     if [[ "$AI_UPDATED" != 1 ]] && ! config_changed && ai_running; then
         log "AI 服务已在运行 (Gateway PID $(running_pid "$GATEWAY_PID"), Node Agent PID $(running_pid "$AGENT_PID"))"
+        register_on_chain || return 1
         publish_public
         return
     fi
@@ -1124,6 +1190,7 @@ launch_ai() {
     fi
     start_processes
     wait_healthy || return 1
+    register_on_chain || return 1
     runtime_stamp > "$RUN_STAMP"
     log "AI 服务已启动"
     log "Gateway: http://127.0.0.1:${GATEWAY_PORT}"
@@ -1292,6 +1359,8 @@ Pantanal AI 服务
 在节点数据目录上安装 Gateway 与 Node Agent，并启动。
 发现更新的 Release 时覆盖程序并重启。8787 与 8788 只监听本机。
 公网 IP 的 80 端口转发 /v1/ 与 /healthz。域名有 TLS 证书时，443 做同样的转发。
+进程健康后用密封密钥文件登记 AI 提供商和每个模型的 offering。
+endpoint 为 https://域名、http://域名 或 http://公网IP。链上读回该地址后启动才算完成。
 
 用法: $(basename "$0") <command>
 
