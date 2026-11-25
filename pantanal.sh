@@ -10,6 +10,7 @@
 # 发现更新的 Release 时覆盖已安装的 geth，并重启节点。
 # --Pantanal 写入 NetworkId 1122、创世块和公网 bootnode。同步模式为 full。
 # 按本机系统选择目录、发布包和防火墙：Ubuntu、Debian、Fedora、RHEL、macOS、Windows。
+# cluster 在同一台机器上启动六个出块节点，HTTP 只监听本机，由现有域名转到对应端口。
 
 set -euo pipefail
 
@@ -1034,27 +1035,530 @@ guide_start() {
     start_geth
 }
 
+cluster_init() {
+    case "$OS_FAMILY" in
+        linux) CLUSTER_ROOT="/data/pantanal-nodes" ;;
+        *) CLUSTER_ROOT="${HOME}/pantanal/nodes" ;;
+    esac
+    CLUSTER_ROOT="${PANTANAL_CLUSTER_ROOT:-$CLUSTER_ROOT}"
+    CLUSTER_SEALER_DIR="${PANTANAL_SEALER_DIR:-/var/lib/pantanal-secrets/genesis-sealers}"
+    CLUSTER_COUNT=6
+    CLUSTER_HASH="7209a7e43fd858f45e3c9addfec967e61d0b65ec464a691fa10fd815f3e88b90"
+}
+
+cluster_http() { printf '%s\n' $((8544 + $1)); }
+cluster_ws() { printf '%s\n' $((8554 + $1)); }
+cluster_p2p() { printf '%s\n' $((30302 + $1)); }
+cluster_auth() { printf '%s\n' $((8570 + $1)); }
+# 本机节点 i 的主域名。节点 1 是 node2，节点 6 是 node7。
+cluster_domain() { printf 'node%d.pantanalchain.com\n' $(($1 + 1)); }
+# 对外名称。节点 1 同时公布 node1 与 node2，其余节点只用主域名。
+cluster_public_label() {
+    if [[ "$1" == 1 ]]; then
+        printf 'https://node1.pantanalchain.com 与 https://node2.pantanalchain.com\n'
+        return 0
+    fi
+    printf 'https://%s\n' "$(cluster_domain "$1")"
+}
+cluster_default_nodes() {
+    printf '%s\n' \
+        node1.pantanalchain.com \
+        node2.pantanalchain.com \
+        node3.pantanalchain.com \
+        node4.pantanalchain.com \
+        node5.pantanalchain.com \
+        node6.pantanalchain.com \
+        node7.pantanalchain.com
+}
+cluster_dir() { printf '%s/node%d\n' "$CLUSTER_ROOT" "$1"; }
+cluster_key_src() { printf '%s/node%d.key\n' "$CLUSTER_SEALER_DIR" "$1"; }
+
+cluster_step() {
+    CLUSTER_STEP=$((CLUSTER_STEP + 1))
+    log "第 ${CLUSTER_STEP} 步: $*"
+}
+
+cluster_fail() {
+    log "这一步没有通过: $*"
+    return 1
+}
+
+cluster_resolve_geth() {
+    local candidate
+    for candidate in "${PANTANAL_GETH:-}" "/pantanal/pantanalchain/geth"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    geth_path
+}
+
+cluster_public_ip() {
+    local ip
+    if [[ -n "${PANTANAL_PUBLIC_IP:-}" ]]; then
+        printf '%s\n' "$PANTANAL_PUBLIC_IP"
+        return 0
+    fi
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}')
+    [[ -n "$ip" ]] || return 1
+    printf '%s\n' "$ip"
+}
+
+cluster_rpc() {
+    curl -fsS -m 3 -X POST "http://127.0.0.1:$1" \
+        -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"method\":\"$2\",\"params\":[],\"id\":1}" 2>/dev/null || true
+}
+
+cluster_rpc_result() {
+    sed -n 's/.*"result":"\([^"]*\)".*/\1/p'
+}
+
+cluster_test_queue_running() {
+    local pid
+    [[ -f /tmp/nodetest.pid ]] || return 1
+    pid=$(tr -d '[:space:]' < /tmp/nodetest.pid)
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+cluster_port_pids() {
+    ss -H -lntup "sport = :$1" 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | sort -u
+}
+
+cluster_stop_pid() {
+    local pid="$1" i
+    kill -0 "$pid" 2>/dev/null || return 0
+    kill "$pid" 2>/dev/null || true
+    for i in 1 2 3 4 5; do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null || true
+}
+
+cluster_stop_node() {
+    local dir pid
+    dir=$(cluster_dir "$1")
+    [[ -f "${dir}/geth.pid" ]] || return 0
+    pid=$(tr -d '[:space:]' < "${dir}/geth.pid")
+    [[ -n "$pid" ]] || return 0
+    log "停止节点 ${1} (PID ${pid})"
+    cluster_stop_pid "$pid"
+    rm -f "${dir}/geth.pid"
+}
+
+cluster_stop() {
+    local i
+    cluster_init
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        cluster_stop_node "$i"
+    done
+    log "六个出块节点已停止"
+}
+
+cluster_status() {
+    local i dir pid port chain block
+    cluster_init
+    log "=== 本机六个出块节点 ==="
+    log "数据目录: ${CLUSTER_ROOT}"
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        dir=$(cluster_dir "$i")
+        port=$(cluster_http "$i")
+        pid=""
+        if [[ -f "${dir}/geth.pid" ]]; then
+            pid=$(tr -d '[:space:]' < "${dir}/geth.pid")
+            if ! kill -0 "$pid" 2>/dev/null; then
+                pid=""
+            fi
+        fi
+        chain=$(cluster_rpc "$port" eth_chainId | cluster_rpc_result)
+        block=$(cluster_rpc "$port" eth_blockNumber | cluster_rpc_result)
+        if [[ -n "$pid" ]]; then
+            log "节点 ${i} $(cluster_public_label "$i") 运行中 PID ${pid} HTTP 127.0.0.1:${port} chainId ${chain:-无响应} 区块 ${block:-无响应}"
+        else
+            log "节点 ${i} $(cluster_public_label "$i") 未运行 HTTP 127.0.0.1:${port}"
+        fi
+    done
+}
+
+cluster_print_plan() {
+    local i
+    log "同一台机器启动六个出块节点。HTTP 与 WebSocket 只绑定 127.0.0.1，公网入口仍是现有的 443 域名。"
+    log "程序: ${CLUSTER_GETH:-未定}    公网地址: ${CLUSTER_IP:-未定}"
+    log "密封密钥目录: ${CLUSTER_SEALER_DIR}"
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        log "节点 ${i}: $(cluster_public_label "$i")  HTTP $(cluster_http "$i")  WS $(cluster_ws "$i")  P2P $(cluster_p2p "$i")  密钥 node${i}.key  目录 $(cluster_dir "$i")"
+    done
+    log "默认公网节点是 node1.pantanalchain.com 到 node7.pantanalchain.com。node1 与 node2 都转到节点 1。"
+    log "只有节点 1 监听 30303。node1 到 node21 的发现端口都是 30303，解析到本机时都进入节点 1。"
+}
+
+cluster_confirm() {
+    local choice
+    if [[ "${PANTANAL_CLUSTER:-}" == yes ]] || ! have_tty; then
+        return 0
+    fi
+    choice=$(prompt_choice "按上面的端口启动六个出块节点" \
+        "继续" \
+        "返回")
+    [[ "$choice" == 1 ]]
+}
+
+cluster_check_geth() {
+    local bin
+    bin=$(cluster_resolve_geth) || {
+        cluster_fail "没有找到 geth。把打包好的程序放到 /pantanal/pantanalchain/geth，或设置 PANTANAL_GETH"
+        return 1
+    }
+    if ! grep -a -q "$CLUSTER_HASH" "$bin"; then
+        cluster_fail "${bin} 不是当前创世的 geth。需要包含创世哈希 0x${CLUSTER_HASH} 的程序"
+        return 1
+    fi
+    CLUSTER_GETH=$bin
+    log "使用 ${CLUSTER_GETH}"
+    log "版本 $(binary_version "$CLUSTER_GETH") $(binary_commit "$CLUSTER_GETH")"
+}
+
+cluster_check_keys() {
+    local i src
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        src=$(cluster_key_src "$i")
+        if ! read_sealer_hex "$src" >/dev/null; then
+            cluster_fail "节点 ${i} 的密封密钥不可用: ${src}"
+            return 1
+        fi
+    done
+    log "六份密封密钥都是 64 位十六进制，内容不写入日志"
+}
+
+cluster_check_ip() {
+    local ip
+    ip=$(cluster_public_ip) || {
+        cluster_fail "没有得到本机公网地址。设置 PANTANAL_PUBLIC_IP 后再运行"
+        return 1
+    }
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || {
+        cluster_fail "公网地址不是 IPv4: ${ip}"
+        return 1
+    }
+    CLUSTER_IP=$ip
+    log "节点对外宣告 ${CLUSTER_IP}"
+}
+
+cluster_ports() {
+    local i port
+    CLUSTER_PORTS=()
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        CLUSTER_PORTS+=("$(cluster_p2p "$i")" "$(cluster_http "$i")" "$(cluster_ws "$i")" "$(cluster_auth "$i")")
+    done
+    printf '%s\n' "${CLUSTER_PORTS[@]}"
+}
+
+cluster_busy_pids() {
+    local port pid
+    for port in $(cluster_ports); do
+        for pid in $(cluster_port_pids "$port"); do
+            printf '%s\n' "$pid"
+        done
+    done | sort -u
+}
+
+cluster_prepare_ports() {
+    local pid cmd choice pids
+    if cluster_test_queue_running; then
+        cluster_fail "本机节点测试队列还在运行（PID $(tr -d '[:space:]' < /tmp/nodetest.pid)）。六个出块节点要使用 8545–8550 和 30303–30308，这些端口属于正在测试的链。测试队列退出之前不启动公链节点，也不停止测试链。队列结束后再执行 $(basename "$0") cluster"
+        return 1
+    fi
+    pids=$(cluster_busy_pids || true)
+    [[ -n "$pids" ]] || {
+        log "8545–8550、8555–8560、30303–30308、8571–8576 都空闲"
+        return 0
+    }
+    log "这些端口上已有进程: ${pids//$'\n'/ }"
+    if [[ "${PANTANAL_CLUSTER_REPLACE:-}" != yes ]]; then
+        if ! have_tty; then
+            cluster_fail "端口被占用。确认可以停掉这些 geth 后，设置 PANTANAL_CLUSTER_REPLACE=yes 再运行"
+            return 1
+        fi
+        choice=$(prompt_choice "端口被已有的 geth 占用" \
+            "停止这些 geth 并继续" \
+            "返回")
+        [[ "$choice" == 1 ]] || {
+            cluster_fail "端口仍被占用"
+            return 1
+        }
+    fi
+    for pid in $pids; do
+        cmd=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+        case "$cmd" in
+            *geth*)
+                log "停止占用端口的 geth (PID ${pid})"
+                cluster_stop_pid "$pid"
+                ;;
+            *)
+                cluster_fail "PID ${pid} 占用了节点端口，但不是 geth，脚本不停它"
+                return 1
+                ;;
+        esac
+    done
+    sleep 1
+    pids=$(cluster_busy_pids || true)
+    [[ -z "$pids" ]] || {
+        cluster_fail "端口仍被占用: ${pids//$'\n'/ }"
+        return 1
+    }
+}
+
+cluster_prepare_dirs() {
+    local i dir src
+    if [[ "$CLUSTER_ROOT" == /data/* ]]; then
+        as_root mkdir -p "$CLUSTER_ROOT"
+        as_root chown "$(id -u):$(id -g)" "$CLUSTER_ROOT"
+    else
+        mkdir -p "$CLUSTER_ROOT"
+    fi
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        dir=$(cluster_dir "$i")
+        mkdir -p "$dir"
+        if [[ "${PANTANAL_CLUSTER_RESET:-}" == yes ]]; then
+            rm -rf "${dir}/geth"
+            log "已清空节点 ${i} 的链数据"
+        fi
+        src=$(cluster_key_src "$i")
+        umask 077
+        cp "$src" "${dir}/sealer.key"
+        chmod 600 "${dir}/sealer.key"
+    done
+    umask 077
+    cat > "${CLUSTER_ROOT}/cluster.conf" <<EOF
+GETH=${CLUSTER_GETH}
+PUBLIC_IP=${CLUSTER_IP}
+SEALER_DIR=${CLUSTER_SEALER_DIR}
+EOF
+    chmod 600 "${CLUSTER_ROOT}/cluster.conf"
+    log "数据目录 ${CLUSTER_ROOT}/node1 到 node6 已写好密封密钥"
+}
+
+cluster_firewall() {
+    if ! command -v ufw >/dev/null 2>&1; then
+        log "本机没有 ufw，跳过防火墙。需要放行 443 以及 30303–30308 的 TCP 和 UDP"
+        return 0
+    fi
+    if ! as_root ufw status 2>/dev/null | grep -q 'Status: active'; then
+        log "ufw 没有启用，跳过防火墙"
+        return 0
+    fi
+    as_root ufw allow 443/tcp >/dev/null
+    as_root ufw allow 30303:30308/tcp >/dev/null
+    as_root ufw allow 30303:30308/udp >/dev/null
+    log "已放行 443/tcp 和 30303–30308 的 TCP、UDP"
+}
+
+cluster_start_node() {
+    local i="$1" dir http ws p2p auth log_file pid
+    dir=$(cluster_dir "$i")
+    http=$(cluster_http "$i")
+    ws=$(cluster_ws "$i")
+    p2p=$(cluster_p2p "$i")
+    auth=$(cluster_auth "$i")
+    log_file="${dir}/geth.log"
+    cluster_stop_node "$i"
+    nohup "$CLUSTER_GETH" \
+        --Pantanal \
+        --datadir "$dir" \
+        --pantanal.sealerkey "${dir}/sealer.key" \
+        --port "$p2p" \
+        --discovery.port "$p2p" \
+        --nat "extip:${CLUSTER_IP}" \
+        --syncmode full \
+        --http --http.addr 127.0.0.1 --http.port "$http" \
+        --http.api eth,net,web3 \
+        --http.vhosts '*' \
+        --ws --ws.addr 127.0.0.1 --ws.port "$ws" \
+        --ws.api eth,net,web3 \
+        --ws.origins '*' \
+        --authrpc.addr 127.0.0.1 \
+        --authrpc.port "$auth" \
+        --authrpc.vhosts '*' \
+        --maxpeers 100 \
+        --verbosity 3 \
+        >> "$log_file" 2>&1 < /dev/null &
+    pid=$!
+    printf '%s\n' "$pid" > "${dir}/geth.pid"
+    disown "$pid" 2>/dev/null || true
+    sleep 2
+    if ! kill -0 "$pid" 2>/dev/null; then
+        log "节点 ${i} 退出了。日志最后 40 行:"
+        tail -n 40 "$log_file" || true
+        cluster_fail "节点 ${i} 没有保持运行"
+        return 1
+    fi
+    log "节点 ${i} 已启动 (PID ${pid})，日志 ${log_file}"
+}
+
+cluster_wait_rpc() {
+    local i port result tries
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        port=$(cluster_http "$i")
+        result=""
+        for tries in $(seq 1 60); do
+            result=$(cluster_rpc "$port" eth_chainId | cluster_rpc_result)
+            [[ -n "$result" ]] && break
+            sleep 1
+        done
+        if [[ "${result,,}" != "0x462" ]]; then
+            log "节点 ${i} 的日志最后 40 行:"
+            tail -n 40 "$(cluster_dir "$i")/geth.log" || true
+            cluster_fail "节点 ${i} 的 chainId 是 ${result:-无响应}，需要 0x462"
+            return 1
+        fi
+        log "节点 ${i} 已回答 chainId 0x462"
+    done
+}
+
+cluster_local_enode() {
+    local i="$1" ipc raw id
+    ipc="$(cluster_dir "$i")/geth.ipc"
+    raw=$("$CLUSTER_GETH" attach "$ipc" --exec 'admin.nodeInfo.enode' 2>/dev/null || true)
+    raw=${raw//\"/}
+    raw=${raw//$'\n'/}
+    raw=${raw//$'\r'/}
+    [[ "$raw" == enode://*@*:* ]] || return 1
+    id=${raw#enode://}
+    id=${id%%@*}
+    printf 'enode://%s@127.0.0.1:%s\n' "$id" "$(cluster_p2p "$i")"
+}
+
+cluster_connect_peers() {
+    local i enode ipc1
+    ipc1="$(cluster_dir 1)/geth.ipc"
+    for i in $(seq 2 "$CLUSTER_COUNT"); do
+        enode=$(cluster_local_enode "$i") || {
+            cluster_fail "节点 ${i} 没有返回本机 enode"
+            return 1
+        }
+        "$CLUSTER_GETH" attach "$ipc1" --exec "admin.addPeer('${enode}')" >/dev/null 2>&1 || {
+            cluster_fail "节点 1 没能连上节点 ${i}"
+            return 1
+        }
+        log "节点 1 已连接节点 ${i}"
+    done
+}
+
+cluster_wait_blocks() {
+    local start now other tries target
+    start=$(cluster_rpc 8545 eth_blockNumber | cluster_rpc_result)
+    start=${start:-0x0}
+    now=$start
+    for tries in $(seq 1 45); do
+        sleep 2
+        now=$(cluster_rpc 8545 eth_blockNumber | cluster_rpc_result)
+        now=${now:-0x0}
+        if [[ $(printf '%d' "$now") -gt $(printf '%d' "$start") ]]; then
+            break
+        fi
+    done
+    if [[ $(printf '%d' "$now") -le $(printf '%d' "$start") ]]; then
+        cluster_fail "节点 1 在 90 秒内没有产出新区块，当前高度 ${now}"
+        return 1
+    fi
+    target=$(printf '%d' "$now")
+    log "节点 1 区块高度到 ${target}"
+    other=0x0
+    for tries in $(seq 1 15); do
+        other=$(cluster_rpc 8546 eth_blockNumber | cluster_rpc_result)
+        other=${other:-0x0}
+        if [[ $(printf '%d' "$other") -ge $target ]]; then
+            log "节点 2 读到同一高度 ${other}"
+            return 0
+        fi
+        sleep 2
+    done
+    cluster_fail "节点 2 的高度是 ${other}，节点 1 已到 ${target}"
+}
+
+cluster_check_nginx() {
+    local name body result
+    for name in $(cluster_default_nodes); do
+        body=$(curl -fsS --resolve "${name}:443:127.0.0.1" -m 8 \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' \
+            "https://${name}/" 2>/dev/null || true)
+        result=$(printf '%s' "$body" | cluster_rpc_result)
+        if [[ "${result,,}" != "0x462" ]]; then
+            cluster_fail "https://${name} 没有返回 chainId 0x462（${result:-无响应}）"
+            return 1
+        fi
+        log "https://${name} 已转到本机节点"
+    done
+}
+
+deploy_cluster() {
+    local i
+    cluster_init
+    CLUSTER_STEP=0
+    CLUSTER_GETH=""
+    CLUSTER_IP=""
+    cluster_step "确认 geth 是当前创世"
+    cluster_check_geth || return 1
+    cluster_step "确认六份创世密封密钥"
+    cluster_check_keys || return 1
+    cluster_step "确认本机公网地址"
+    cluster_check_ip || return 1
+    cluster_print_plan
+    cluster_confirm || return 1
+    cluster_step "确认端口可以给这六个节点"
+    cluster_prepare_ports || return 1
+    cluster_step "准备六个数据目录"
+    cluster_prepare_dirs || return 1
+    cluster_step "放行公网端口"
+    cluster_firewall || return 1
+    cluster_step "启动六个出块节点"
+    for i in $(seq 1 "$CLUSTER_COUNT"); do
+        cluster_start_node "$i" || return 1
+    done
+    cluster_step "等待六个节点回答 chainId"
+    cluster_wait_rpc || return 1
+    cluster_step "让六个节点在本机互相连接"
+    cluster_connect_peers || return 1
+    cluster_step "等待节点 1 出块，并让节点 2 读到同一高度"
+    cluster_wait_blocks || return 1
+    cluster_step "从默认节点 node1.pantanalchain.com 到 node7.pantanalchain.com 读取本机节点"
+    cluster_check_nginx || return 1
+    log "六个出块节点已部署完成，并且正在出块。"
+    log "停止它们: $(basename "$0") cluster-stop"
+    log "查看它们: $(basename "$0") cluster-status"
+}
+
+guide_cluster() {
+    deploy_cluster
+}
+
 interactive_menu() {
     local choice
     while true; do
         choice=$(prompt_choice "Pantanal 公链节点" \
             "安装或更新并启动" \
             "启动已安装的节点" \
+            "在本机部署六个出块节点" \
             "停止" \
             "查看状态" \
             "退出")
         case "$choice" in
             1) guide_install ;;
             2) guide_start ;;
-            3) stop_geth ;;
-            4) show_status ;;
-            5) return 0 ;;
+            3) guide_cluster ;;
+            4) stop_geth ;;
+            5) show_status ;;
+            6) return 0 ;;
         esac
         printf '\n' >/dev/tty
     done
 }
 
 show_help() {
+    cluster_init
     cat <<EOF
 Pantanal 公链节点
 
@@ -1077,7 +1581,21 @@ Pantanal 公链节点
   stop                停止节点
   status              查看进程、部署模式和链 ID
   monitor             巡检。有新版本时覆盖并重启，退出后按上次的部署模式拉起
+  cluster             在本机部署六个出块节点，并逐步检查到出块和域名可访问
+  cluster-stop        停止这六个出块节点
+  cluster-status      查看这六个出块节点
   help                显示此说明
+
+六个出块节点使用打包好的 geth --Pantanal，不下载 Release，也不使用本机测试链目录。
+数据目录是 ${CLUSTER_ROOT:-/data/pantanal-nodes}/node1 到 node6。
+HTTP 8545–8550 与 WebSocket 8555–8560 只绑定 127.0.0.1。
+P2P 分别是 30303–30308，认证端口是 8571–8576。
+默认公网节点是 node1.pantanalchain.com 到 node7.pantanalchain.com。node1 与 node2 都转到 8545，node3 到 node7 按顺序转到其余 HTTP 端口。
+密封密钥默认读取 /var/lib/pantanal-secrets/genesis-sealers/node1.key 到 node6.key。
+可用 PANTANAL_GETH、PANTANAL_PUBLIC_IP、PANTANAL_SEALER_DIR、PANTANAL_CLUSTER_ROOT 覆盖。
+端口上已有 geth 时，交互运行会询问；非交互需设置 PANTANAL_CLUSTER_REPLACE=yes。
+本机节点测试队列还在运行时，cluster 不启动，也不停止测试链。
+PANTANAL_CLUSTER=yes 跳过启动前的确认。PANTANAL_CLUSTER_RESET=yes 会清空这六个目录里的链数据。
 
 公链参数由 geth --Pantanal 决定：NetworkId 1122、内置创世块、公网 bootnode。
 当前系统 ${OS_ID} (${ARCH})。数据目录 ${DATADIR}，程序目录 ${BIN_DIR}。
@@ -1133,6 +1651,15 @@ main() {
             ;;
         monitor)
             monitor
+            ;;
+        cluster)
+            deploy_cluster
+            ;;
+        cluster-stop)
+            cluster_stop
+            ;;
+        cluster-status)
+            cluster_status
             ;;
         help|--help|-h)
             show_help
