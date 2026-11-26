@@ -3,8 +3,9 @@
 #
 # 参数是系统类型：ubuntu、debian、fedora、rhel、opensuse、arch、linux、macos、windows。
 # 不带参数时按本机识别。
-# 入口为 SSH 与 geth P2P 30303。出口放行。
-# 8545 与 8790 不对外开放。执行后立即启用防火墙。
+# 入口为 SSH、80、443，以及 geth P2P 30303。出口放行。
+# 8545、8555、8787 与 8788 不对外开放。
+# 已经启用的 ufw 只追加这些规则，不清空原有规则。
 #
 # 用法: ADMIN_IP=203.0.113.8 ./setup_firewall.sh ubuntu
 
@@ -45,8 +46,9 @@ usage() {
   macos              应用程序防火墙，允许 geth，并打开远程登录
   windows            Windows 防火墙
 
-入口: 22/tcp，30303/tcp，30303/udp
+入口: 22/tcp，80/tcp，443/tcp，30303/tcp，30303/udp
 出口: 放行
+已启用的防火墙只追加上述端口，不清空原有规则。
 未设置 ADMIN_IP 时，22/tcp 对所有地址开放。macOS 远程登录不按地址过滤。
 EOF
 }
@@ -96,7 +98,7 @@ detect_os() {
 
 allow_note() {
     echo "=== Pantanal 节点防火墙 (${OS_ID}) ==="
-    echo "入口: 22/tcp, ${P2P_PORT}/tcp, ${P2P_PORT}/udp"
+    echo "入口: 22/tcp, 80/tcp, 443/tcp, 30303/tcp, 30303/udp"
     echo "出口: 放行"
     if [[ "$ADMIN_IP" == "0.0.0.0/0" ]]; then
         echo "警告: 未设置 ADMIN_IP，22/tcp 对所有地址开放"
@@ -116,7 +118,16 @@ apply_ufw() {
         as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y ufw
     fi
     allow_note
-    as_root ufw --force reset
+    if as_root ufw status 2>/dev/null | grep -q 'Status: active'; then
+        as_root ufw allow 80/tcp comment 'Pantanal HTTP' >/dev/null
+        as_root ufw allow 443/tcp comment 'Pantanal HTTPS' >/dev/null
+        as_root ufw allow 30303/tcp comment 'Geth P2P' >/dev/null
+        as_root ufw allow 30303/udp comment 'Geth discovery' >/dev/null
+        echo "ufw 已在运行，已追加 80、443 和 30303，没有清空原有规则"
+        echo
+        as_root ufw status numbered
+        return 0
+    fi
     as_root ufw default deny incoming
     as_root ufw default allow outgoing
     if [[ "$ADMIN_IP" == "0.0.0.0/0" ]]; then
@@ -124,8 +135,10 @@ apply_ufw() {
     else
         as_root ufw allow from "$ADMIN_IP" to any port 22 proto tcp comment 'SSH'
     fi
-    as_root ufw allow "${P2P_PORT}/tcp" comment 'Geth P2P'
-    as_root ufw allow "${P2P_PORT}/udp" comment 'Geth discovery'
+    as_root ufw allow 80/tcp comment 'Pantanal HTTP'
+    as_root ufw allow 443/tcp comment 'Pantanal HTTPS'
+    as_root ufw allow 30303/tcp comment 'Geth P2P'
+    as_root ufw allow 30303/udp comment 'Geth discovery'
     as_root ufw --force enable
     echo
     as_root ufw status numbered
@@ -153,8 +166,10 @@ apply_firewalld() {
     fi
     allow_note
     as_root systemctl enable --now firewalld
-    fw_add --add-port="${P2P_PORT}/tcp"
-    fw_add --add-port="${P2P_PORT}/udp"
+    fw_add --add-service=http
+    fw_add --add-service=https
+    fw_add --add-port=30303/tcp
+    fw_add --add-port=30303/udp
     if [[ "$ADMIN_IP" == "0.0.0.0/0" ]]; then
         fw_add --add-service=ssh
     else

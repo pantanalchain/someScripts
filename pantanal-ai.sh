@@ -3,11 +3,12 @@
 #
 # 在 pantanal.sh 使用的同一数据目录上安装 Gateway 与 Node Agent。
 # Gateway 监听 127.0.0.1:8787，Node Agent 监听 127.0.0.1:8788。
+# 源码树存在时从 pantanalchain 编译。源码树不存在时使用 Release。
+# 已有 Nginx 时不另写系统 nginx。没有这份 Nginx 时，80 与 443 转发 /v1/ 与 /healthz。
 # 上游 Key、主密钥、nodeSecret、keystore 口令和私钥只写在仅所有者可读的文件中。
 # 启动参数只包含这些文件的路径。
 # 发现更新的 Release 时覆盖已安装的程序，并重启 AI 服务。
 # 8787 与 8788 不对外开放。
-# 公网 IP 的 80 端口把 /v1/ 与 /healthz 转到 127.0.0.1:8787。
 # 配置了域名且已有 TLS 证书时，443 做同样的转发。
 # 进程健康后必须 registerProvider 与 registerOffering。链上读回该提供商后启动才算完成。
 
@@ -18,6 +19,8 @@ RELEASE_API="https://api.github.com/repos/pantanalchain/someScripts/releases/lat
 GATEWAY_PORT=8787
 AGENT_PORT=8788
 RPC_URL="http://127.0.0.1:8545"
+CHAIN_ROOT="${PANTANAL_CHAIN_ROOT:-/pantanal/pantanalchain}"
+AI_BIN_DIR=""
 AI_NAMES=(pantanal-gateway pantanal-node-agent pantanal-settlement-proposer pantanal-consensus-agent pantanal-aivc-agent)
 
 PROVIDER=""
@@ -416,6 +419,14 @@ sealer_key_ok() {
     normalize_sealer_hex "$raw" >/dev/null
 }
 
+first_model() {
+    printf '%s' "$MODELS" | awk -F, '{gsub(/^[ \t]+|[ \t]+$/, "", $1); print $1}'
+}
+
+docker_front_present() {
+    [[ -f /pantanal/blockscout/blockscout/docker-compose/nginx/nginx.conf ]]
+}
+
 ensure_sealer() {
     if sealer_key_ok; then
         return 0
@@ -563,14 +574,18 @@ platform_asset() {
 }
 
 ai_bin() {
-    local name="$1"
-    if [[ -x "${BIN_DIR}/${name}" ]]; then
-        printf '%s\n' "${BIN_DIR}/${name}"
-    elif [[ -x "${BIN_DIR}/${name}.exe" ]]; then
-        printf '%s\n' "${BIN_DIR}/${name}.exe"
-    else
-        return 1
-    fi
+    local name="$1" dir
+    for dir in ${AI_BIN_DIR:-} "$BIN_DIR"; do
+        [[ -n "$dir" ]] || continue
+        if [[ -x "${dir}/${name}" ]]; then
+            printf '%s\n' "${dir}/${name}"
+            return 0
+        elif [[ -x "${dir}/${name}.exe" ]]; then
+            printf '%s\n' "${dir}/${name}.exe"
+            return 0
+        fi
+    done
+    return 1
 }
 
 ai_installed() {
@@ -636,9 +651,43 @@ download_release() {
     esac
 }
 
+build_ai_from_source() {
+    local root="$CHAIN_ROOT" dest="${PANTANAL_AI_BIN:-$CHAIN_ROOT/build/ai}" name stamp="" new
+    [[ -d "$root/cmd/pantanal-gateway" ]] || return 1
+    command -v go >/dev/null 2>&1 || {
+        log "源码树在 ${root}，本机没有 go，不能编译 AI 程序"
+        return 1
+    }
+    mkdir -p "$dest"
+    for name in "${AI_NAMES[@]}"; do
+        if ! (cd "$root" && go build -o "$dest/$name" "./cmd/$name"); then
+            log "从源码编译 ${name} 失败"
+            return 1
+        fi
+    done
+    AI_BIN_DIR="$dest"
+    for name in "${AI_NAMES[@]}"; do
+        new=$(file_sha "$dest/$name")
+        stamp="${stamp}${new}"
+    done
+    ensure_datadir
+    if [[ -f "$STAMP_FILE" && "$(tr -d '[:space:]' < "$STAMP_FILE")" == "source${stamp}" ]]; then
+        AI_UPDATED=0
+        log "AI 程序与当前源码一致: ${dest}"
+        return 0
+    fi
+    printf 'source%s\n' "$stamp" > "$STAMP_FILE"
+    AI_UPDATED=1
+    log "已从源码编译 AI 程序: ${dest}"
+}
+
 sync_ai() {
     local asset meta name found
     AI_UPDATED=0
+    if [[ -d "$CHAIN_ROOT/cmd/pantanal-gateway" ]]; then
+        build_ai_from_source
+        return $?
+    fi
     asset=$(platform_asset)
     meta=$(remote_asset_meta "$asset" || true)
     if ai_installed && [[ -n "$meta" && -f "$STAMP_FILE" ]]; then
@@ -713,10 +762,16 @@ stop_pid_file() {
 }
 
 stop_ai() {
+    local pidfile
+    shopt -s nullglob
+    for pidfile in "$AI_DIR"/agent-node*.pid "$AI_DIR"/aivc-*.pid; do
+        stop_pid_file "$pidfile" "$(basename "$pidfile" .pid)"
+    done
+    shopt -u nullglob
     stop_pid_file "$AGENT_PID" "Node Agent"
-    stop_pid_file "$GATEWAY_PID" "Gateway"
-    stop_pid_file "${AI_DIR}/proposer.pid" "settlement proposer"
     stop_pid_file "${AI_DIR}/consensus.pid" "consensus agent"
+    stop_pid_file "${AI_DIR}/proposer.pid" "settlement proposer"
+    stop_pid_file "$GATEWAY_PID" "Gateway"
 }
 
 worker_address() {
@@ -795,13 +850,17 @@ config_changed() {
 start_processes() {
     local gateway agent
     clear_secret_env
-    gateway=$(ai_bin pantanal-gateway)
-    agent=$(ai_bin pantanal-node-agent)
+    gateway=$(ai_bin pantanal-gateway) || return 1
+    agent=$(ai_bin pantanal-node-agent) || return 1
     ensure_datadir
     log "启动 Gateway 127.0.0.1:${GATEWAY_PORT}"
-    PANTANAL_ALLOW_LOOPBACK=1 \
-    PANTANAL_WORKER_ENDPOINTS="${NODE_ADDRESS}=http://127.0.0.1:${AGENT_PORT}" \
     PANTANAL_COMPANION_DIR="$AI_DIR" \
+    PANTANAL_OBSERVED_DIRS="$DATADIR" \
+    PANTANAL_BENCHMARK_MODEL="$(first_model)" \
+    PANTANAL_VERIFIER_AI_KEY_FILE="$UPSTREAM_FILE" \
+    PANTANAL_VERIFIER_PROVIDER="$PROVIDER" \
+    PANTANAL_VERIFIER_MODEL="$(first_model)" \
+    PANTANAL_AIVC_KEY_FILES="$SEALER_KEY_FILE" \
         nohup "$gateway" -cmd serve \
             -listen "127.0.0.1:${GATEWAY_PORT}" \
             -rpc "$RPC_URL" \
@@ -1144,33 +1203,38 @@ provider_endpoint() {
     printf 'http://%s\n' "$PUBLIC_IP"
 }
 
+register_models() {
+    local agent="$1" rpc="$2" key="$3" pid="$4" raw model
+    local models=()
+    IFS=',' read -ra models <<< "$MODELS"
+    for raw in "${models[@]}"; do
+        model=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        [[ -n "$model" ]] || continue
+        "$agent" -cmd register-offering -rpc "$rpc" -model "$model" \
+            -profile-id "$pid" -tier "$TIER" \
+            -worker-key-file "$key" -passphrase-file "$PASS_FILE" \
+            -price-in 1000000000000000 -price-out 2000000000000000 || return 1
+    done
+}
+
 register_on_chain() {
-    local endpoint agent pid model raw
-    endpoint=$(provider_endpoint) || {
-        log "没有可对外登记的 Gateway 地址"
-        return 1
-    }
+    local endpoint agent pid
     agent=$(ai_bin pantanal-node-agent) || {
         log "未安装 pantanal-node-agent"
         return 1
     }
     pid=$(profile_id)
     PROFILE_ID=$pid
+    endpoint=$(provider_endpoint) || {
+        log "没有可对外登记的 Gateway 地址"
+        return 1
+    }
     log "登记 AI 提供商 ${endpoint}"
     "$agent" -cmd register -rpc "$RPC_URL" -public-url "$endpoint" \
         -worker-key-file "$SEALER_KEY_FILE" -passphrase-file "$PASS_FILE" \
         -profile-id "$pid" \
         -price-in 1000000000000000 -price-out 2000000000000000 || return 1
-    local models=()
-    IFS=',' read -ra models <<< "$MODELS"
-    for raw in "${models[@]}"; do
-        model=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        [[ -n "$model" ]] || continue
-        "$agent" -cmd register-offering -rpc "$RPC_URL" -model "$model" \
-            -profile-id "$pid" -tier "$TIER" \
-            -worker-key-file "$SEALER_KEY_FILE" -passphrase-file "$PASS_FILE" \
-            -price-in 1000000000000000 -price-out 2000000000000000 || return 1
-    done
+    register_models "$agent" "$RPC_URL" "$SEALER_KEY_FILE" "$pid" || return 1
     log "链上已登记 AI 提供商 ${endpoint}"
 }
 
@@ -1182,14 +1246,20 @@ launch_ai() {
     if [[ "$AI_UPDATED" != 1 ]] && ! config_changed && ai_running; then
         log "AI 服务已在运行 (Gateway PID $(running_pid "$GATEWAY_PID"), Node Agent PID $(running_pid "$AGENT_PID"))"
         register_on_chain || return 1
-        publish_public
+        finish_public
         return
     fi
     if ai_running || running_pid "$GATEWAY_PID" >/dev/null || running_pid "$AGENT_PID" >/dev/null; then
         stop_ai
     fi
-    start_processes
-    wait_healthy || return 1
+    if ! start_processes; then
+        stop_ai
+        return 1
+    fi
+    if ! wait_healthy; then
+        stop_ai
+        return 1
+    fi
     register_on_chain || return 1
     runtime_stamp > "$RUN_STAMP"
     log "AI 服务已启动"
@@ -1197,6 +1267,14 @@ launch_ai() {
     log "Node Agent: http://127.0.0.1:${AGENT_PORT}"
     log "RPC: ${RPC_URL}"
     log "日志: ${GATEWAY_LOG} ${AGENT_LOG}"
+    finish_public
+}
+
+finish_public() {
+    if docker_front_present; then
+        log "公网 /v1/ 与 /healthz 由现有 Nginx 转到 127.0.0.1:${GATEWAY_PORT}"
+        return 0
+    fi
     publish_public
 }
 
@@ -1357,10 +1435,9 @@ show_help() {
 Pantanal AI 服务
 
 在节点数据目录上安装 Gateway 与 Node Agent，并启动。
-发现更新的 Release 时覆盖程序并重启。8787 与 8788 只监听本机。
-公网 IP 的 80 端口转发 /v1/ 与 /healthz。域名有 TLS 证书时，443 做同样的转发。
-进程健康后用密封密钥文件登记 AI 提供商和每个模型的 offering。
-endpoint 为 https://域名、http://域名 或 http://公网IP。链上读回该地址后启动才算完成。
+源码树 ${CHAIN_ROOT} 存在时从源码编译并在程序变更后重启。源码树不存在时使用 Release。
+8787 与 8788 只监听本机。已有 Nginx 时由它转发 /v1/ 与 /healthz。没有这份 Nginx 时，系统 nginx 转发 80 和 443。
+进程健康后用密封密钥文件登记 AI 提供商和每个模型的 offering。endpoint 为 https://域名、http://域名 或 http://公网IP。链上读回该地址后启动才算完成。
 
 用法: $(basename "$0") <command>
 
