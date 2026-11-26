@@ -10,7 +10,7 @@
 # 发现更新的 Release 时覆盖已安装的 geth，并重启节点。
 # --Pantanal 写入 NetworkId 1122、创世块和公网 bootnode。同步模式为 full。
 # 按本机系统选择目录、发布包和防火墙：Ubuntu、Debian、Fedora、RHEL、macOS、Windows。
-# cluster 在同一台机器上启动六个出块节点，HTTP 只监听本机，由现有域名转到对应端口。
+# cluster 在同一台机器上启动七个节点。node1 到 node6 出块，node7 只同步。HTTP 只监听本机，每个域名转到自己的端口。
 
 set -euo pipefail
 
@@ -1042,7 +1042,8 @@ cluster_init() {
     esac
     CLUSTER_ROOT="${PANTANAL_CLUSTER_ROOT:-$CLUSTER_ROOT}"
     CLUSTER_SEALER_DIR="${PANTANAL_SEALER_DIR:-/var/lib/pantanal-secrets/genesis-sealers}"
-    CLUSTER_COUNT=6
+    CLUSTER_COUNT=7
+    CLUSTER_SEALERS=6
     CLUSTER_HASH="7209a7e43fd858f45e3c9addfec967e61d0b65ec464a691fa10fd815f3e88b90"
 }
 
@@ -1050,14 +1051,9 @@ cluster_http() { printf '%s\n' $((8544 + $1)); }
 cluster_ws() { printf '%s\n' $((8554 + $1)); }
 cluster_p2p() { printf '%s\n' $((30302 + $1)); }
 cluster_auth() { printf '%s\n' $((8570 + $1)); }
-# 本机节点 i 的主域名。节点 1 是 node2，节点 6 是 node7。
-cluster_domain() { printf 'node%d.pantanalchain.com\n' $(($1 + 1)); }
-# 对外名称。节点 1 同时公布 node1 与 node2，其余节点只用主域名。
+# 本机节点 i 就是 nodei.pantanalchain.com，每个域名只转到这一台节点。
+cluster_domain() { printf 'node%d.pantanalchain.com\n' "$1"; }
 cluster_public_label() {
-    if [[ "$1" == 1 ]]; then
-        printf 'https://node1.pantanalchain.com 与 https://node2.pantanalchain.com\n'
-        return 0
-    fi
     printf 'https://%s\n' "$(cluster_domain "$1")"
 }
 cluster_default_nodes() {
@@ -1154,13 +1150,13 @@ cluster_stop() {
     for i in $(seq 1 "$CLUSTER_COUNT"); do
         cluster_stop_node "$i"
     done
-    log "六个出块节点已停止"
+    log "七个节点已停止。node1 到 node6 出块，node7 只同步"
 }
 
 cluster_status() {
     local i dir pid port chain block
     cluster_init
-    log "=== 本机六个出块节点 ==="
+    log "=== 本机七个节点 ==="
     log "数据目录: ${CLUSTER_ROOT}"
     for i in $(seq 1 "$CLUSTER_COUNT"); do
         dir=$(cluster_dir "$i")
@@ -1184,13 +1180,17 @@ cluster_status() {
 
 cluster_print_plan() {
     local i
-    log "同一台机器启动六个出块节点。HTTP 与 WebSocket 只绑定 127.0.0.1，公网入口仍是现有的 443 域名。"
+    log "同一台机器启动七个节点。node1 到 node6 出块，node7 只同步。HTTP 与 WebSocket 只绑定 127.0.0.1，公网入口仍是现有的 443 域名。"
     log "程序: ${CLUSTER_GETH:-未定}    公网地址: ${CLUSTER_IP:-未定}"
     log "密封密钥目录: ${CLUSTER_SEALER_DIR}"
     for i in $(seq 1 "$CLUSTER_COUNT"); do
-        log "节点 ${i}: $(cluster_public_label "$i")  HTTP $(cluster_http "$i")  WS $(cluster_ws "$i")  P2P $(cluster_p2p "$i")  密钥 node${i}.key  目录 $(cluster_dir "$i")"
+        if [[ "$i" -le "$CLUSTER_SEALERS" ]]; then
+            log "节点 ${i}: $(cluster_public_label "$i")  HTTP $(cluster_http "$i")  WS $(cluster_ws "$i")  P2P $(cluster_p2p "$i")  密钥 node${i}.key  目录 $(cluster_dir "$i")"
+        else
+            log "节点 ${i}: $(cluster_public_label "$i")  HTTP $(cluster_http "$i")  WS $(cluster_ws "$i")  P2P $(cluster_p2p "$i")  只同步  目录 $(cluster_dir "$i")"
+        fi
     done
-    log "默认公网节点是 node1.pantanalchain.com 到 node7.pantanalchain.com。node1 与 node2 都转到节点 1。"
+    log "node1.pantanalchain.com 到 node7.pantanalchain.com 各自是一台节点。node1 是 8545，之后每个域名的 HTTP 加 1，直到 node7 是 8551。"
     log "只有节点 1 监听 30303。node1 到 node21 的发现端口都是 30303，解析到本机时都进入节点 1。"
 }
 
@@ -1199,7 +1199,7 @@ cluster_confirm() {
     if [[ "${PANTANAL_CLUSTER:-}" == yes ]] || ! have_tty; then
         return 0
     fi
-    choice=$(prompt_choice "按上面的端口启动六个出块节点" \
+    choice=$(prompt_choice "按上面的端口启动七个节点" \
         "继续" \
         "返回")
     [[ "$choice" == 1 ]]
@@ -1222,14 +1222,14 @@ cluster_check_geth() {
 
 cluster_check_keys() {
     local i src
-    for i in $(seq 1 "$CLUSTER_COUNT"); do
+    for i in $(seq 1 "$CLUSTER_SEALERS"); do
         src=$(cluster_key_src "$i")
         if ! read_sealer_hex "$src" >/dev/null; then
             cluster_fail "节点 ${i} 的密封密钥不可用: ${src}"
             return 1
         fi
     done
-    log "六份密封密钥都是 64 位十六进制，内容不写入日志"
+    log "六份密封密钥都是 64 位十六进制，内容不写入日志。node7 只同步，不使用密封密钥"
 }
 
 cluster_check_ip() {
@@ -1267,12 +1267,12 @@ cluster_busy_pids() {
 cluster_prepare_ports() {
     local pid cmd choice pids
     if cluster_test_queue_running; then
-        cluster_fail "本机节点测试队列还在运行（PID $(tr -d '[:space:]' < /tmp/nodetest.pid)）。六个出块节点要使用 8545–8550 和 30303–30308，这些端口属于正在测试的链。测试队列退出之前不启动公链节点，也不停止测试链。队列结束后再执行 $(basename "$0") cluster"
+        cluster_fail "本机节点测试队列还在运行（PID $(tr -d '[:space:]' < /tmp/nodetest.pid)）。七个节点要使用 8545–8551 和 30303–30309，其中 8545–8550 属于正在测试的链。测试队列退出之前不启动公链节点，也不停止测试链。队列结束后再执行 $(basename "$0") cluster"
         return 1
     fi
     pids=$(cluster_busy_pids || true)
     [[ -n "$pids" ]] || {
-        log "8545–8550、8555–8560、30303–30308、8571–8576 都空闲"
+        log "8545–8551、8555–8561、30303–30309、8571–8577 都空闲"
         return 0
     }
     log "这些端口上已有进程: ${pids//$'\n'/ }"
@@ -1326,6 +1326,10 @@ cluster_prepare_dirs() {
             log "已清空节点 ${i} 的链数据"
         fi
         src=$(cluster_key_src "$i")
+        if [[ "$i" -gt "$CLUSTER_SEALERS" ]]; then
+            rm -f "${dir}/sealer.key"
+            continue
+        fi
         umask 077
         cp "$src" "${dir}/sealer.key"
         chmod 600 "${dir}/sealer.key"
@@ -1337,12 +1341,12 @@ PUBLIC_IP=${CLUSTER_IP}
 SEALER_DIR=${CLUSTER_SEALER_DIR}
 EOF
     chmod 600 "${CLUSTER_ROOT}/cluster.conf"
-    log "数据目录 ${CLUSTER_ROOT}/node1 到 node6 已写好密封密钥"
+    log "数据目录 ${CLUSTER_ROOT}/node1 到 node7 已写好。node1 到 node6 有密封密钥"
 }
 
 cluster_firewall() {
     if ! command -v ufw >/dev/null 2>&1; then
-        log "本机没有 ufw，跳过防火墙。需要放行 443 以及 30303–30308 的 TCP 和 UDP"
+        log "本机没有 ufw，跳过防火墙。需要放行 443 以及 30303–30309 的 TCP 和 UDP"
         return 0
     fi
     if ! as_root ufw status 2>/dev/null | grep -q 'Status: active'; then
@@ -1350,13 +1354,13 @@ cluster_firewall() {
         return 0
     fi
     as_root ufw allow 443/tcp >/dev/null
-    as_root ufw allow 30303:30308/tcp >/dev/null
-    as_root ufw allow 30303:30308/udp >/dev/null
-    log "已放行 443/tcp 和 30303–30308 的 TCP、UDP"
+    as_root ufw allow 30303:30309/tcp >/dev/null
+    as_root ufw allow 30303:30309/udp >/dev/null
+    log "已放行 443/tcp 和 30303–30309 的 TCP、UDP"
 }
 
 cluster_start_node() {
-    local i="$1" dir http ws p2p auth log_file pid
+    local i="$1" dir http ws p2p auth log_file pid cmd
     dir=$(cluster_dir "$i")
     http=$(cluster_http "$i")
     ws=$(cluster_ws "$i")
@@ -1364,26 +1368,30 @@ cluster_start_node() {
     auth=$(cluster_auth "$i")
     log_file="${dir}/geth.log"
     cluster_stop_node "$i"
-    nohup "$CLUSTER_GETH" \
-        --Pantanal \
-        --datadir "$dir" \
-        --pantanal.sealerkey "${dir}/sealer.key" \
-        --port "$p2p" \
-        --discovery.port "$p2p" \
-        --nat "extip:${CLUSTER_IP}" \
-        --syncmode full \
-        --http --http.addr 127.0.0.1 --http.port "$http" \
-        --http.api eth,net,web3 \
-        --http.vhosts '*' \
-        --ws --ws.addr 127.0.0.1 --ws.port "$ws" \
-        --ws.api eth,net,web3 \
-        --ws.origins '*' \
-        --authrpc.addr 127.0.0.1 \
-        --authrpc.port "$auth" \
-        --authrpc.vhosts '*' \
-        --maxpeers 100 \
-        --verbosity 3 \
-        >> "$log_file" 2>&1 < /dev/null &
+    cmd=(
+        "$CLUSTER_GETH"
+        --Pantanal
+        --datadir "$dir"
+        --port "$p2p"
+        --discovery.port "$p2p"
+        --nat "extip:${CLUSTER_IP}"
+        --syncmode full
+        --http --http.addr 127.0.0.1 --http.port "$http"
+        --http.api eth,net,web3
+        --http.vhosts '*'
+        --ws --ws.addr 127.0.0.1 --ws.port "$ws"
+        --ws.api eth,net,web3
+        --ws.origins '*'
+        --authrpc.addr 127.0.0.1
+        --authrpc.port "$auth"
+        --authrpc.vhosts '*'
+        --maxpeers 100
+        --verbosity 3
+    )
+    if [[ -f "${dir}/sealer.key" ]]; then
+        cmd+=(--pantanal.sealerkey "${dir}/sealer.key")
+    fi
+    nohup "${cmd[@]}" >> "$log_file" 2>&1 < /dev/null &
     pid=$!
     printf '%s\n' "$pid" > "${dir}/geth.pid"
     disown "$pid" 2>/dev/null || true
@@ -1508,25 +1516,25 @@ deploy_cluster() {
     cluster_check_ip || return 1
     cluster_print_plan
     cluster_confirm || return 1
-    cluster_step "确认端口可以给这六个节点"
+    cluster_step "确认端口可以给这七个节点"
     cluster_prepare_ports || return 1
-    cluster_step "准备六个数据目录"
+    cluster_step "准备七个数据目录"
     cluster_prepare_dirs || return 1
     cluster_step "放行公网端口"
     cluster_firewall || return 1
-    cluster_step "启动六个出块节点"
+    cluster_step "启动七个节点。node1 到 node6 出块，node7 只同步"
     for i in $(seq 1 "$CLUSTER_COUNT"); do
         cluster_start_node "$i" || return 1
     done
-    cluster_step "等待六个节点回答 chainId"
+    cluster_step "等待七个节点回答 chainId"
     cluster_wait_rpc || return 1
-    cluster_step "让六个节点在本机互相连接"
+    cluster_step "让七个节点在本机互相连接"
     cluster_connect_peers || return 1
     cluster_step "等待节点 1 出块，并让节点 2 读到同一高度"
     cluster_wait_blocks || return 1
     cluster_step "从默认节点 node1.pantanalchain.com 到 node7.pantanalchain.com 读取本机节点"
     cluster_check_nginx || return 1
-    log "六个出块节点已部署完成，并且正在出块。"
+    log "七个节点已部署完成。node1 到 node6 正在出块，node7 只同步。"
     log "停止它们: $(basename "$0") cluster-stop"
     log "查看它们: $(basename "$0") cluster-status"
 }
@@ -1541,7 +1549,7 @@ interactive_menu() {
         choice=$(prompt_choice "Pantanal 公链节点" \
             "安装或更新并启动" \
             "启动已安装的节点" \
-            "在本机部署六个出块节点" \
+            "在本机部署七个节点" \
             "停止" \
             "查看状态" \
             "退出")
@@ -1581,21 +1589,21 @@ Pantanal 公链节点
   stop                停止节点
   status              查看进程、部署模式和链 ID
   monitor             巡检。有新版本时覆盖并重启，退出后按上次的部署模式拉起
-  cluster             在本机部署六个出块节点，并逐步检查到出块和域名可访问
-  cluster-stop        停止这六个出块节点
-  cluster-status      查看这六个出块节点
+  cluster             在本机部署七个节点，并逐步检查到出块和域名可访问
+  cluster-stop        停止这七个节点
+  cluster-status      查看这七个节点
   help                显示此说明
 
-六个出块节点使用打包好的 geth --Pantanal，不下载 Release，也不使用本机测试链目录。
-数据目录是 ${CLUSTER_ROOT:-/data/pantanal-nodes}/node1 到 node6。
-HTTP 8545–8550 与 WebSocket 8555–8560 只绑定 127.0.0.1。
-P2P 分别是 30303–30308，认证端口是 8571–8576。
-默认公网节点是 node1.pantanalchain.com 到 node7.pantanalchain.com。node1 与 node2 都转到 8545，node3 到 node7 按顺序转到其余 HTTP 端口。
-密封密钥默认读取 /var/lib/pantanal-secrets/genesis-sealers/node1.key 到 node6.key。
+七个节点使用打包好的 geth --Pantanal，不下载 Release，也不使用本机测试链目录。
+数据目录是 ${CLUSTER_ROOT:-/data/pantanal-nodes}/node1 到 node7。
+HTTP 8545–8551 与 WebSocket 8555–8561 只绑定 127.0.0.1。
+P2P 分别是 30303–30309，认证端口是 8571–8577。
+node1.pantanalchain.com 到 node7.pantanalchain.com 各自是一台节点。node1 的 HTTP 是 8545，之后每个域名加 1，node7 是 8551。
+node1 到 node6 使用 /var/lib/pantanal-secrets/genesis-sealers/node1.key 到 node6.key 出块。node7 没有密封密钥，只同步。
 可用 PANTANAL_GETH、PANTANAL_PUBLIC_IP、PANTANAL_SEALER_DIR、PANTANAL_CLUSTER_ROOT 覆盖。
 端口上已有 geth 时，交互运行会询问；非交互需设置 PANTANAL_CLUSTER_REPLACE=yes。
 本机节点测试队列还在运行时，cluster 不启动，也不停止测试链。
-PANTANAL_CLUSTER=yes 跳过启动前的确认。PANTANAL_CLUSTER_RESET=yes 会清空这六个目录里的链数据。
+PANTANAL_CLUSTER=yes 跳过启动前的确认。PANTANAL_CLUSTER_RESET=yes 会清空这七个目录里的链数据。
 
 公链参数由 geth --Pantanal 决定：NetworkId 1122、内置创世块、公网 bootnode。
 当前系统 ${OS_ID} (${ARCH})。数据目录 ${DATADIR}，程序目录 ${BIN_DIR}。
