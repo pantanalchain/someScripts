@@ -127,7 +127,6 @@ detect_platform() {
     NODE_SECRET_FILE="${AI_DIR}/node.secret"
     PASS_FILE="${AI_DIR}/keystore.pass"
     UPSTREAM_FILE="${AI_DIR}/upstream.key"
-    SESSION_FILE="${AI_DIR}/session-agent.key"
     GATEWAY_PID="${AI_DIR}/gateway.pid"
     AGENT_PID="${AI_DIR}/agent.pid"
     GATEWAY_LOG="${AI_DIR}/gateway.log"
@@ -216,7 +215,7 @@ ensure_datadir() {
 
 clear_secret_env() {
     unset PANTANAL_UPSTREAM_KEY PANTANAL_KEYSTORE_PASS PANTANAL_GATEWAY_SECRET \
-        PANTANAL_WORKER_KEY PANTANAL_PROPOSER_KEY PANTANAL_SESSION_AGENT_KEY \
+        PANTANAL_WORKER_KEY PANTANAL_PROPOSER_KEY \
         PANTANAL_SETTLEMENT_KEY || true
 }
 
@@ -866,7 +865,6 @@ start_processes() {
             -rpc "$RPC_URL" \
             -gateway-secret-file "$GATEWAY_SECRET_FILE" \
             -proposer-key-file "$SEALER_KEY_FILE" \
-            -session-agent-file "$SESSION_FILE" \
             >> "$GATEWAY_LOG" 2>&1 < /dev/null &
     printf '%s\n' "$!" > "$GATEWAY_PID"
     disown "$!" 2>/dev/null || true
@@ -1460,7 +1458,6 @@ RPC: ${RPC_URL}
 上游 Key 写入 ${UPSTREAM_FILE}。
 keystore 口令写入 ${PASS_FILE}。
 Gateway 主密钥写入 ${GATEWAY_SECRET_FILE}。节点进程使用由主密钥和密封密钥地址派生的 nodeSecret。
-会话代理私钥由 Gateway 写入 ${SESSION_FILE}。
 这些文件权限均为仅所有者可读。内容不进入命令行，也不写入日志。
 已有合法文件时直接使用，环境变量不会覆盖它。
 
