@@ -24,6 +24,7 @@ AI_BIN_DIR=""
 AI_NAMES=(pantanal-gateway pantanal-node-agent pantanal-settlement-proposer pantanal-consensus-agent pantanal-aivc-agent)
 
 PROVIDER=""
+UPSTREAM=""
 MODELS=""
 TIER=""
 PROFILE_ID=""
@@ -221,6 +222,7 @@ clear_secret_env() {
 
 load_ai_conf() {
     PROVIDER=""
+    UPSTREAM=""
     MODELS=""
     TIER=""
     PROFILE_ID=""
@@ -232,6 +234,7 @@ load_ai_conf() {
     while IFS='=' read -r key value; do
         case "$key" in
             PROVIDER) PROVIDER=$value ;;
+            UPSTREAM) UPSTREAM=$value ;;
             MODELS) MODELS=$value ;;
             TIER) TIER=$value ;;
             PROFILE_ID) PROFILE_ID=$value ;;
@@ -247,6 +250,7 @@ save_ai_conf() {
     umask 077
     cat > "$AI_CONF" <<EOF
 PROVIDER=${PROVIDER}
+UPSTREAM=${UPSTREAM}
 MODELS=${MODELS}
 TIER=${TIER}
 PROFILE_ID=${PROFILE_ID}
@@ -282,6 +286,28 @@ apply_provider_defaults() {
         fi
     fi
     [[ -n "$TIER" ]] || TIER=default
+    apply_upstream
+}
+
+# deepseek 用 https://api.deepseek.com，其余提供商用 https://api.guanma.top。
+apply_upstream() {
+    local want given
+    if [[ "$PROVIDER" == deepseek ]]; then
+        want=https://api.deepseek.com
+    else
+        want=https://api.guanma.top
+    fi
+    if [[ -n "${PANTANAL_AI_UPSTREAM:-}" ]]; then
+        given=$(printf '%s' "$PANTANAL_AI_UPSTREAM" | tr -d '[:space:]')
+        given=${given%/}
+        if [[ "$given" != "$want" ]]; then
+            log "上游地址必须是 ${want}"
+            return 1
+        fi
+        UPSTREAM=$given
+        return 0
+    fi
+    UPSTREAM=$want
 }
 
 fill_empty_defaults() {
@@ -294,14 +320,15 @@ fill_empty_defaults() {
         fi
     fi
     [[ -n "$TIER" ]] || TIER=default
+    apply_upstream
 }
 
 choose_provider() {
     local choice
     choice=$(prompt_choice "上游提供商" \
-        "OpenAI，默认模型 gpt-4o-mini" \
-        "DeepSeek，默认模型 deepseek-chat" \
-        "自行填写提供商和模型")
+        "OpenAI 兼容，上游 https://api.guanma.top，默认模型 gpt-4o-mini" \
+        "DeepSeek，上游 https://api.deepseek.com，默认模型 deepseek-chat" \
+        "自行填写提供商和模型，上游 https://api.guanma.top")
     case "$choice" in
         2)
             PROVIDER=deepseek
@@ -519,8 +546,9 @@ configure_ai() {
     if [[ "$interactive" == interactive ]]; then
         choose_provider || return 1
     else
-        apply_provider_defaults
+        apply_provider_defaults || return 1
     fi
+    apply_upstream || return 1
     ensure_secret_file "$UPSTREAM_FILE" 8 "上游 Key" "${PANTANAL_UPSTREAM_KEY:-}" "$interactive" || return 1
     ensure_secret_file "$PASS_FILE" 8 "keystore 口令" "${PANTANAL_KEYSTORE_PASS:-}" "$interactive" || return 1
     if [[ "$interactive" == interactive ]] && ! secret_ok "$GATEWAY_SECRET_FILE" 16; then
@@ -548,6 +576,7 @@ configure_ai() {
     save_ai_conf
     clear_secret_env
     log "上游提供商: ${PROVIDER}"
+    log "上游: ${UPSTREAM}"
     log "模型: ${MODELS}"
 }
 
@@ -852,7 +881,12 @@ start_processes() {
     gateway=$(ai_bin pantanal-gateway) || return 1
     agent=$(ai_bin pantanal-node-agent) || return 1
     ensure_datadir
+    [[ -n "$UPSTREAM" ]] || {
+        log "上游地址为空"
+        return 1
+    }
     log "启动 Gateway 127.0.0.1:${GATEWAY_PORT}"
+    PANTANAL_UPSTREAM_BASE="$UPSTREAM" \
     PANTANAL_COMPANION_DIR="$AI_DIR" \
     PANTANAL_OBSERVED_DIRS="$DATADIR" \
     PANTANAL_BENCHMARK_MODEL="$(first_model)" \
@@ -869,7 +903,8 @@ start_processes() {
     printf '%s\n' "$!" > "$GATEWAY_PID"
     disown "$!" 2>/dev/null || true
 
-    log "启动 Node Agent 127.0.0.1:${AGENT_PORT}"
+    log "启动 Node Agent 127.0.0.1:${AGENT_PORT} 上游 ${UPSTREAM}"
+    PANTANAL_UPSTREAM_BASE="$UPSTREAM" \
     nohup "$agent" -cmd serve \
         -listen "127.0.0.1:${AGENT_PORT}" \
         -rpc "$RPC_URL" \
@@ -1285,7 +1320,8 @@ install_ai() {
 
 start_command() {
     load_ai_conf
-    fill_empty_defaults
+    fill_empty_defaults || return 1
+    save_ai_conf
     secret_ok "$UPSTREAM_FILE" 8 || {
         log "还没有上游 Key。先执行安装。"
         return 1
@@ -1331,6 +1367,7 @@ show_status() {
         log "Node Agent /healthz: ${code:-无响应}"
     fi
     log "上游提供商: ${PROVIDER:-未配置}"
+    log "上游: ${UPSTREAM:-未配置}"
     log "模型: ${MODELS:-未配置}"
     log "档位: ${TIER:-未配置}"
     if secret_ok "$GATEWAY_SECRET_FILE" 16; then
@@ -1367,7 +1404,8 @@ show_status() {
 
 monitor() {
     load_ai_conf
-    fill_empty_defaults
+    fill_empty_defaults || return 1
+    save_ai_conf
     secret_ok "$UPSTREAM_FILE" 8 || {
         log "还没有上游 Key，巡检不启动 AI 服务"
         return 1
@@ -1392,7 +1430,7 @@ monitor() {
 
 guide_start() {
     load_ai_conf
-    fill_empty_defaults
+    fill_empty_defaults || return 1
     if [[ ! -f "$AI_CONF" ]]; then
         install_ai interactive
         return
@@ -1466,6 +1504,7 @@ Gateway 主密钥写入 ${GATEWAY_SECRET_FILE}。节点进程使用由主密钥�
   PANTANAL_KEYSTORE_PASS    keystore 口令，至少 8 个字符
   PANTANAL_GATEWAY_SECRET   已有主密钥，至少 16 个字符。未设置且文件不存在时生成本机主密钥
   PANTANAL_AI_PROVIDER      上游提供商，默认 openai
+  PANTANAL_AI_UPSTREAM      上游地址。提供商是 deepseek 时为 https://api.deepseek.com，其余为 https://api.guanma.top
   PANTANAL_AI_MODELS        逗号分隔的模型。OpenAI 默认 gpt-4o-mini，DeepSeek 默认 deepseek-chat
   PANTANAL_AI_TIER          档位，默认 default
   PANTANAL_AI_PROFILE       profile 编号。留空时按提供商或档位生成
