@@ -674,19 +674,27 @@ download_release() {
     DL_BIN=$bin
 }
 
+replace_bin() {
+    local src="$1" dest="$2" tmp
+    tmp="${dest}.new"
+    if [[ -w "$(dirname "$dest")" || ! -e "$(dirname "$dest")" && -w "$(dirname "$(dirname "$dest")")" ]]; then
+        mkdir -p "$(dirname "$dest")"
+        cp "$src" "$tmp"
+        chmod 755 "$tmp"
+        mv -f "$tmp" "$dest"
+    else
+        as_root mkdir -p "$(dirname "$dest")"
+        as_root cp "$src" "$tmp"
+        as_root chmod 755 "$tmp"
+        as_root mv -f "$tmp" "$dest"
+    fi
+}
+
 place_geth() {
     local bin="$1" name dest
     name=$(basename "$bin")
     dest="${BIN_DIR}/${name}"
-    if [[ -w "$BIN_DIR" || ! -e "$BIN_DIR" && -w "$(dirname "$BIN_DIR")" ]]; then
-        mkdir -p "$BIN_DIR"
-        cp "$bin" "$dest"
-        chmod 755 "$dest"
-    else
-        as_root mkdir -p "$BIN_DIR"
-        as_root cp "$bin" "$dest"
-        as_root chmod 755 "$dest"
-    fi
+    replace_bin "$bin" "$dest"
     log "已安装 $(binary_version "$dest") $(binary_commit "$dest")"
     log "路径: $dest"
 }
@@ -1173,15 +1181,7 @@ download_node_agent() {
         return 1
     fi
     dest="${BIN_DIR}/pantanal-node-agent"
-    if [[ -w "$BIN_DIR" || ! -e "$BIN_DIR" && -w "$(dirname "$BIN_DIR")" ]]; then
-        mkdir -p "$BIN_DIR"
-        cp "$found" "$dest"
-        chmod 755 "$dest"
-    else
-        as_root mkdir -p "$BIN_DIR"
-        as_root cp "$found" "$dest"
-        as_root chmod 755 "$dest"
-    fi
+    replace_bin "$found" "$dest"
     rm -rf "$dir"
 }
 
@@ -1220,6 +1220,82 @@ detect_public_ip() {
 status_flag() {
     local line="$1" key="$2"
     printf '%s\n' "$line" | tr ' ' '\n' | awk -F= -v key="$key" '$1==key{print $2; exit}'
+}
+
+seat_rotate_state() {
+    python3 - "http://${HTTP_ADDR}:${HTTP_PORT}" <<'PY'
+import json, sys, urllib.request
+
+def keccak256(data: bytes) -> bytes:
+    def rot(x, n):
+        return ((x << n) | (x >> (64 - n))) & 0xFFFFFFFFFFFFFFFF
+    rc = [0x0000000000000001,0x0000000000008082,0x800000000000808A,0x8000000080008000,0x000000000000808B,0x0000000080000001,0x8000000080008081,0x8000000000008009,0x000000000000008A,0x0000000000000088,0x0000000080008009,0x000000008000000A,0x000000008000808B,0x800000000000008B,0x8000000000008089,0x8000000000008003,0x8000000000008002,0x8000000000000080,0x000000000000800A,0x800000008000000A,0x8000000080008081,0x8000000000008080,0x0000000080000001,0x8000000080008008]
+    r = [[0,36,3,41,18],[1,44,10,45,2],[62,6,43,15,61],[28,55,25,21,56],[27,20,39,8,14]]
+    st = [0]*25
+    buf = bytearray(data); buf.append(0x01)
+    while len(buf)%136 != 135: buf.append(0)
+    buf.append(0x80)
+    for off in range(0,len(buf),136):
+        for i in range(17):
+            st[i] ^= int.from_bytes(buf[off+i*8:off+i*8+8],'little')
+        for rnd in range(24):
+            c=[st[x]^st[x+5]^st[x+10]^st[x+15]^st[x+20] for x in range(5)]
+            d=[c[(x-1)%5]^rot(c[(x+1)%5],1) for x in range(5)]
+            for i in range(25): st[i]^=d[i%5]
+            b=[0]*25
+            for y in range(5):
+                for x in range(5):
+                    b[y+5*((2*x+3*y)%5)] = rot(st[x+5*y], r[x][y])
+            for y in range(5):
+                for x in range(5):
+                    st[x+5*y] = b[x+5*y] ^ ((~b[(x+1)%5+5*y]) & b[(x+2)%5+5*y])
+            st[0]^=rc[rnd]
+    return b''.join(x.to_bytes(8,'little') for x in st[:4])
+
+def rpc(url, method, params=None):
+    req = urllib.request.Request(url, data=json.dumps({"jsonrpc":"2.0","method":method,"params":params or [],"id":1}).encode(), headers={"Content-Type":"application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=8))["result"]
+
+url = sys.argv[1]
+blk = rpc(url, "eth_getBlockByNumber", ["latest", False])
+day = int(blk["timestamp"], 16) // 86400
+seat = "0x0000000000000000000000000000000000000700"
+def call(sig):
+    data = "0x" + keccak256(sig.encode()).hex()[:8]
+    return int(rpc(url, "eth_call", [{"to":seat,"data":data},"latest"]), 16)
+print(day, call("lastDailyRotateDay()"), call("rotateActive()"))
+PY
+}
+
+wait_for_seat() {
+    local agent="$1" addr="$2"
+    local start_day="" day rotate_day rotate_active status seated deadline now
+    deadline=$(( $(date +%s) + 26 * 3600 ))
+    log "节点 ${addr} 还没有入席，保持运行并等待入席或下一 UTC 日竞选提交"
+    while true; do
+        status=$("$agent" -cmd node-status -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE") || return 1
+        seated=$(status_flag "$status" seated)
+        if [[ "$seated" == true ]]; then
+            log "节点 ${addr} 已入席"
+            return 0
+        fi
+        read -r day rotate_day rotate_active <<<"$(seat_rotate_state || true)"
+        if [[ -z "$start_day" && "$day" =~ ^[0-9]+$ ]]; then
+            start_day=$day
+        fi
+        if [[ -n "$start_day" && "$rotate_day" =~ ^[0-9]+$ && "$rotate_active" =~ ^[0-9]+$ ]]; then
+            if (( rotate_day > start_day && rotate_active == 0 )); then
+                break
+            fi
+        fi
+        now=$(date +%s)
+        if (( now >= deadline )); then
+            break
+        fi
+        sleep 5
+    done
+    log "节点 ${addr} 已登记，但还没有进入在席名单"
+    return 1
 }
 
 join_validator() {
@@ -1271,17 +1347,7 @@ join_validator() {
     fi
     log "申请入席 ${addr}"
     "$agent" -cmd seat -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE" || return 1
-    for i in $(seq 1 36); do
-        status=$("$agent" -cmd node-status -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE") || return 1
-        seated=$(status_flag "$status" seated)
-        if [[ "$seated" == true ]]; then
-            log "节点 ${addr} 已入席"
-            return 0
-        fi
-        sleep 5
-    done
-    log "节点 ${addr} 已登记，但还没有进入在席名单"
-    return 1
+    wait_for_seat "$agent" "$addr"
 }
 
 ensure_check_scripts() {

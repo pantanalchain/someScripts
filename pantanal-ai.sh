@@ -643,19 +643,27 @@ remote_asset_meta() {
     '
 }
 
+replace_bin() {
+    local src="$1" dest="$2" tmp
+    tmp="${dest}.new"
+    if [[ -w "$(dirname "$dest")" || ! -e "$(dirname "$dest")" && -w "$(dirname "$(dirname "$dest")")" ]]; then
+        mkdir -p "$(dirname "$dest")"
+        cp "$src" "$tmp"
+        chmod 755 "$tmp"
+        mv -f "$tmp" "$dest"
+    else
+        as_root mkdir -p "$(dirname "$dest")"
+        as_root cp "$src" "$tmp"
+        as_root chmod 755 "$tmp"
+        as_root mv -f "$tmp" "$dest"
+    fi
+}
+
 place_bin() {
     local bin="$1" name dest
     name=$(basename "$bin")
     dest="${BIN_DIR}/${name}"
-    if [[ -w "$BIN_DIR" || ! -e "$BIN_DIR" && -w "$(dirname "$BIN_DIR")" ]]; then
-        mkdir -p "$BIN_DIR"
-        cp "$bin" "$dest"
-        chmod 755 "$dest"
-    else
-        as_root mkdir -p "$BIN_DIR"
-        as_root cp "$bin" "$dest"
-        as_root chmod 755 "$dest"
-    fi
+    replace_bin "$bin" "$dest"
     log "已安装 ${dest}"
 }
 
