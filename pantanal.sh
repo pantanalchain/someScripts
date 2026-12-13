@@ -16,13 +16,16 @@ set -euo pipefail
 RELEASE_BASE="https://github.com/pantanalchain/someScripts/releases/latest/download"
 RELEASE_API="https://api.github.com/repos/pantanalchain/someScripts/releases/latest"
 FIREWALL_URL="https://pantanalchain.github.io/someScripts/setup_firewall.sh"
+SCRIPT_RAW="https://raw.githubusercontent.com/pantanalchain/someScripts/main"
+SCRIPT_PAGES="https://pantanalchain.github.io/someScripts"
+CHECK_DIR=""
 P2P_PORT=30303
 HTTP_ADDR="127.0.0.1"
 HTTP_PORT=8545
 HTTP_API="eth,net,web3"
 WS_PORT=8555
 CONSOLE_PORT=8790
-GENESIS_MARK="3bdfe7a49e685ec63b819dc4d17323c4c292a0b545e5a7f3507d45a850c5c1c8"
+GENESIS_MARK="052983530dc08d0b92d7dbd953f47962f8819d7ddc758e71962ac96f549b8ef0"
 
 GETH_UPDATED=0
 GCMODE=full
@@ -799,6 +802,547 @@ write_run_mode() {
     printf '%s %s\n' "$GCMODE" "$SEALER" > "$RUN_MODE_FILE"
 }
 
+rpc_json() {
+    local method="$1" params="${2:-[]}"
+    curl -fsS -m 5 -X POST "http://${HTTP_ADDR}:${HTTP_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"method\":\"${method}\",\"params\":${params},\"id\":1}"
+}
+
+rpc_field() {
+    local method="$1" params="${2:-[]}"
+    rpc_json "$method" "$params" | python3 -c 'import json,sys
+raw=sys.stdin.read()
+if not raw:
+    raise SystemExit(1)
+data=json.loads(raw)
+result=data.get("result")
+if result is False:
+    print("false")
+elif result is True:
+    print("true")
+elif result is None:
+    raise SystemExit(1)
+else:
+    print(result)
+'
+}
+
+ipc_path() {
+    if [[ "${OS_FAMILY:-}" == windows ]]; then
+        printf '%s\n' '\\.\pipe\geth.ipc'
+    else
+        printf '%s\n' "${DATADIR}/geth.ipc"
+    fi
+}
+
+wait_ipc() {
+    local ipc i
+    ipc=$(ipc_path)
+    for i in $(seq 1 30); do
+        if [[ "${OS_FAMILY:-}" == windows || -S "$ipc" ]]; then
+            return 0
+        fi
+        sleep 1
+    done
+    log "没有找到 IPC ${ipc}"
+    return 1
+}
+
+probe_bootnode() {
+    local host="$1" port="$2"
+    python3 - "$host" "$port" <<'PY'
+import os, socket, sys, time
+
+def keccak256(data: bytes) -> bytes:
+    def rot(x, n):
+        return ((x << n) | (x >> (64 - n))) & 0xFFFFFFFFFFFFFFFF
+    rc = [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+        0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+        0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    ]
+    r = [[0, 36, 3, 41, 18],[1, 44, 10, 45, 2],[62, 6, 43, 15, 61],[28, 55, 25, 21, 56],[27, 20, 39, 8, 14]]
+    st = [0] * 25
+    rate = 136
+    buf = bytearray(data)
+    buf.append(0x01)
+    while len(buf) % rate != rate - 1:
+        buf.append(0)
+    buf.append(0x80)
+    for off in range(0, len(buf), rate):
+        for i in range(rate // 8):
+            st[i] ^= int.from_bytes(buf[off + i * 8:off + i * 8 + 8], "little")
+        for rnd in range(24):
+            c = [st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20] for x in range(5)]
+            d = [c[(x - 1) % 5] ^ rot(c[(x + 1) % 5], 1) for x in range(5)]
+            for i in range(25):
+                st[i] ^= d[i % 5]
+            b = [0] * 25
+            for y in range(5):
+                for x in range(5):
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = rot(st[x + 5 * y], r[x][y])
+            for y in range(5):
+                for x in range(5):
+                    st[x + 5 * y] = b[x + 5 * y] ^ ((~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y])
+            st[0] ^= rc[rnd]
+    return b"".join(x.to_bytes(8, "little") for x in st[:4])
+
+P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+def inv(a, m):
+    return pow(a, m - 2, m)
+
+def point_add(p, q):
+    if p is None:
+        return q
+    if q is None:
+        return p
+    if p[0] == q[0] and (p[1] != q[1] or p[1] == 0):
+        return None
+    if p == q:
+        lam = (3 * p[0] * p[0] * inv(2 * p[1], P)) % P
+    else:
+        lam = ((q[1] - p[1]) * inv((q[0] - p[0]) % P, P)) % P
+    x = (lam * lam - p[0] - q[0]) % P
+    y = (lam * (p[0] - x) - p[1]) % P
+    return (x, y)
+
+def point_mul(k, p=G):
+    r = None
+    while k:
+        if k & 1:
+            r = point_add(r, p)
+        p = point_add(p, p)
+        k >>= 1
+    return r
+
+def sign(priv, digest):
+    z = int.from_bytes(digest, "big")
+    while True:
+        k = int.from_bytes(os.urandom(32), "big") % N
+        if k == 0:
+            continue
+        x, y = point_mul(k)
+        r = x % N
+        if r == 0:
+            continue
+        s = (inv(k, N) * (z + r * priv)) % N
+        if s == 0:
+            continue
+        if s > N // 2:
+            s = N - s
+            y = P - y
+        recid = (y & 1) | (2 if x >= N else 0)
+        return r, s, recid
+
+def recover(digest, r, s, recid):
+    x = r + (N if recid & 2 else 0)
+    if x >= P:
+        return None
+    y2 = (pow(x, 3, P) + 7) % P
+    y = pow(y2, (P + 1) // 4, P)
+    if (y & 1) != (recid & 1):
+        y = P - y
+    R = (x, y)
+    z = int.from_bytes(digest, "big")
+    rinv = inv(r, N)
+    return point_add(point_mul((-z * rinv) % N), point_mul((s * rinv) % N, R))
+
+def rlp_bytes(b):
+    if len(b) == 1 and b[0] < 0x80:
+        return b
+    if len(b) < 56:
+        return bytes([0x80 + len(b)]) + b
+    lenb = len(b).to_bytes((len(b).bit_length() + 7) // 8, "big")
+    return bytes([0xB7 + len(lenb)]) + lenb + b
+
+def rlp_int(n):
+    if n == 0:
+        return b"\x80"
+    return rlp_bytes(n.to_bytes((n.bit_length() + 7) // 8, "big"))
+
+def rlp_list(items):
+    payload = b"".join(items)
+    if len(payload) < 56:
+        return bytes([0xC0 + len(payload)]) + payload
+    lenb = len(payload).to_bytes((len(payload).bit_length() + 7) // 8, "big")
+    return bytes([0xF7 + len(lenb)]) + lenb + payload
+
+def endpoint(ip, udp, tcp):
+    return rlp_list([rlp_bytes(socket.inet_aton(ip)), rlp_int(udp), rlp_int(tcp)])
+
+host, port = sys.argv[1], int(sys.argv[2])
+ip = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0]
+priv = int.from_bytes(os.urandom(32), "big") % N or 1
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("0.0.0.0", 0))
+sock.settimeout(3)
+local_port = sock.getsockname()[1]
+ping = rlp_list([rlp_int(4), endpoint("127.0.0.1", local_port, local_port), endpoint(ip, port, 0), rlp_int(int(time.time()) + 20)])
+body = bytes([1]) + ping
+digest = keccak256(body)
+r, s, recid = sign(priv, digest)
+signed = r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([recid]) + body
+packet = keccak256(signed) + signed
+sock.sendto(packet, (ip, port))
+deadline = time.time() + 3
+while time.time() < deadline:
+    try:
+        data, addr = sock.recvfrom(1280)
+    except socket.timeout:
+        break
+    if addr[0] != ip or len(data) < 98:
+        continue
+    signed = data[32:]
+    if keccak256(signed) != data[:32]:
+        continue
+    sig, body = signed[:65], signed[65:]
+    pub = recover(keccak256(body), int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:64], "big"), sig[64])
+    if pub is None or body[0] != 2:
+        continue
+    pub_bytes = pub[0].to_bytes(32, "big") + pub[1].to_bytes(32, "big")
+    print("enode://%s@%s:%d" % (pub_bytes.hex(), ip, port))
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+peer_count() {
+    local raw
+    raw=$(rpc_field net_peerCount 2>/dev/null || true)
+    if [[ "$raw" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        printf '%d\n' "$((raw))"
+        return 0
+    fi
+    printf '0\n'
+}
+
+add_static_peers() {
+    local geth ipc i host enode added=0
+    command -v python3 >/dev/null 2>&1 || {
+        log "需要 python3 才能探测 bootnode"
+        return 1
+    }
+    geth=$(geth_path) || geth=$(resolve_geth) || {
+        log "没有找到 geth，不能添加静态对端"
+        return 1
+    }
+    wait_ipc || return 1
+    ipc=$(ipc_path)
+    for i in $(seq 1 21); do
+        host="node${i}.pantanalchain.com"
+        enode=$(probe_bootnode "$host" "$P2P_PORT" 2>/dev/null || true)
+        [[ "$enode" == enode://* ]] || continue
+        if "$geth" attach --exec "admin.addPeer(\"${enode}\")" "$ipc" >/dev/null 2>&1; then
+            "$geth" attach --exec "admin.addTrustedPeer(\"${enode}\")" "$ipc" >/dev/null 2>&1 || true
+            log "已静态连接 ${host}"
+            added=$((added + 1))
+        fi
+    done
+    [[ "$added" -gt 0 ]]
+}
+
+ensure_static_peers() {
+    local i
+    if (( $(peer_count) > 0 )); then
+        log "对端: $(peer_count)"
+        return 0
+    fi
+    for i in 1 2 3 4 5 6; do
+        add_static_peers || true
+        if (( $(peer_count) > 0 )); then
+            log "对端: $(peer_count)"
+            return 0
+        fi
+        sleep 5
+    done
+    log "静态连接 bootnode 后对端仍是 0"
+    return 1
+}
+
+remote_head() {
+    local i host raw
+    for i in 1 2 3 4 5 6 7; do
+        host="https://node${i}.pantanalchain.com"
+        raw=$(curl -fsS -m 5 -X POST "$host" -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' 2>/dev/null \
+            | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("result") or "")
+except Exception:
+    print("")
+' || true)
+        if [[ "$raw" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            printf '%s\n' "$raw"
+            return 0
+        fi
+    done
+    return 1
+}
+
+wait_chain_sync() {
+    local i height syncing remote
+    command -v python3 >/dev/null 2>&1 || {
+        log "需要 python3 才能等待同步"
+        return 1
+    }
+    for i in $(seq 1 180); do
+        height=$(rpc_field eth_blockNumber 2>/dev/null || true)
+        syncing=$(rpc_field eth_syncing 2>/dev/null || true)
+        if [[ "$height" =~ ^0x[0-9a-fA-F]+$ ]] && (( height > 0 )); then
+            if remote=$(remote_head); then
+                if (( height + 3 >= remote )); then
+                    log "已同步到区块 ${height}"
+                    return 0
+                fi
+            elif [[ "$syncing" == "false" ]]; then
+                log "已同步到区块 ${height}"
+                return 0
+            fi
+        fi
+        sleep 5
+    done
+    log "等待同步超时，当前高度 ${height:-未知}"
+    return 1
+}
+
+node_agent_path() {
+    local candidate
+    for candidate in "${BIN_DIR}/pantanal-node-agent" "${BIN_DIR}/pantanal-node-agent.exe" \
+        "$(command -v pantanal-node-agent 2>/dev/null || true)"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+node_agent_ready() {
+    local bin="$1" help
+    help=$("$bin" -h 2>&1 || true)
+    [[ "$help" == *"worker-key-file"* && "$help" == *"seat"* ]]
+}
+
+download_node_agent() {
+    local os ext asset archive dir nested found dest
+    command -v curl >/dev/null 2>&1 || {
+        log "需要 curl 才能下载 pantanal-node-agent"
+        return 1
+    }
+    case "$OS_FAMILY" in
+        linux) os=linux; ext=tar.gz ;;
+        macos) os=darwin; ext=tar.gz ;;
+        windows) os=windows; ext=zip ;;
+        *) return 1 ;;
+    esac
+    asset="pantanal-ai-${os}-${ARCH}.${ext}"
+    dir=$(mktemp -d)
+    archive="${dir}/${asset}"
+    log "下载 pantanal-node-agent: ${RELEASE_BASE}/${asset}"
+    if ! curl -fL --retry 3 --retry-delay 2 -o "$archive" "${RELEASE_BASE}/${asset}"; then
+        rm -rf "$dir"
+        log "下载 AI 发布包失败"
+        return 1
+    fi
+    case "$asset" in
+        *.tar.gz) tar -xzf "$archive" -C "$dir" ;;
+        *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -qo "$archive" -d "$dir"
+            else
+                python3 -m zipfile -e "$archive" "$dir"
+            fi
+            ;;
+    esac
+    nested=$(find "$dir" -type f -name program.tar.gz | head -n 1 || true)
+    if [[ -n "$nested" ]]; then
+        tar -xzf "$nested" -C "$dir"
+    fi
+    found=$(find "$dir" -type f \( -name pantanal-node-agent -o -name pantanal-node-agent.exe \) | head -n 1 || true)
+    if [[ -z "$found" ]]; then
+        rm -rf "$dir"
+        log "发布包中没有 pantanal-node-agent"
+        return 1
+    fi
+    dest="${BIN_DIR}/pantanal-node-agent"
+    if [[ -w "$BIN_DIR" || ! -e "$BIN_DIR" && -w "$(dirname "$BIN_DIR")" ]]; then
+        mkdir -p "$BIN_DIR"
+        cp "$found" "$dest"
+        chmod 755 "$dest"
+    else
+        as_root mkdir -p "$BIN_DIR"
+        as_root cp "$found" "$dest"
+        as_root chmod 755 "$dest"
+    fi
+    rm -rf "$dir"
+}
+
+ensure_node_agent() {
+    local bin=""
+    if bin=$(node_agent_path) && node_agent_ready "$bin"; then
+        NODE_AGENT_BIN=$bin
+        return 0
+    fi
+    download_node_agent || return 1
+    bin=$(node_agent_path) || return 1
+    if ! node_agent_ready "$bin"; then
+        log "当前 pantanal-node-agent 不能用密钥文件执行 register-node 和 seat"
+        return 1
+    fi
+    NODE_AGENT_BIN=$bin
+}
+
+detect_public_ip() {
+    local ip url
+    if [[ -n "${PANTANAL_PUBLIC_IP:-}" ]]; then
+        printf '%s\n' "$PANTANAL_PUBLIC_IP"
+        return 0
+    fi
+    for url in https://api.ipify.org https://ifconfig.me/ip; do
+        ip=$(curl -4 -fsS -m 5 "$url" 2>/dev/null || true)
+        ip=$(printf '%s' "$ip" | tr -d '[:space:]')
+        if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    done
+    return 1
+}
+
+status_flag() {
+    local line="$1" key="$2"
+    printf '%s\n' "$line" | tr ' ' '\n' | awk -F= -v key="$key" '$1==key{print $2; exit}'
+}
+
+join_validator() {
+    local agent addr status node_type stake min_hex balance public_ip i seated
+    if [[ "$SEALER" != on ]] || ! sealer_key_ok; then
+        return 0
+    fi
+    ensure_node_agent || return 1
+    agent=$NODE_AGENT_BIN
+    addr=$("$agent" -cmd address -worker-key-file "$SEALER_KEY_FILE") || return 1
+    status=$("$agent" -cmd node-status -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE") || return 1
+    if [[ "$(status_flag "$status" registered)" == true && "$(status_flag "$status" seated)" == true ]]; then
+        log "节点 ${addr} 已登记并入席"
+        return 0
+    fi
+    node_type="${PANTANAL_NODE_TYPE:-regular}"
+    if [[ "$node_type" == super ]]; then
+        stake="5000000000000000000000000"
+    else
+        node_type=regular
+        stake="2000000000000000000000000"
+    fi
+    public_ip=$(detect_public_ip) || {
+        log "没有可用的公网 IP，不能登记节点"
+        return 1
+    }
+    balance=$(rpc_field eth_getBalance "[\"${addr}\",\"latest\"]" 2>/dev/null || true)
+    if [[ ! "$balance" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        log "本机 RPC 没有返回密封地址余额"
+        return 1
+    fi
+    if ! python3 -c 'import sys; bal=int(sys.argv[1],16); stake=int(sys.argv[2]); raise SystemExit(0 if bal>stake else 1)' "$balance" "$stake"; then
+        if [[ "$(status_flag "$status" registered)" != true ]]; then
+            log "密封地址 ${addr} 余额不足以质押 ${stake} wei"
+            return 1
+        fi
+    fi
+    if [[ "$(status_flag "$status" registered)" != true ]]; then
+        log "质押并登记节点 ${addr}"
+        if [[ "$node_type" == super ]]; then
+            "$agent" -cmd register-node -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" \
+                -worker-key-file "$SEALER_KEY_FILE" -public-url "http://${public_ip}" \
+                -node-type super -ai-worker=true -stake "$stake" || return 1
+        else
+            "$agent" -cmd register-node -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" \
+                -worker-key-file "$SEALER_KEY_FILE" -public-url "http://${public_ip}" \
+                -node-type regular -ai-worker=true -stake "$stake" || return 1
+        fi
+    fi
+    log "申请入席 ${addr}"
+    "$agent" -cmd seat -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE" || return 1
+    for i in $(seq 1 36); do
+        status=$("$agent" -cmd node-status -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE") || return 1
+        seated=$(status_flag "$status" seated)
+        if [[ "$seated" == true ]]; then
+            log "节点 ${addr} 已入席"
+            return 0
+        fi
+        sleep 5
+    done
+    log "节点 ${addr} 已登记，但还没有进入在席名单"
+    return 1
+}
+
+ensure_check_scripts() {
+    local home dest name
+    home=$(cd "$(dirname "$0")" && pwd)
+    if [[ -f "${home}/checks/run.sh" && -f "${home}/checks/common.sh" ]]; then
+        CHECK_DIR="${home}/checks"
+        return 0
+    fi
+    dest="${home}/checks"
+    if ! mkdir -p "$dest" 2>/dev/null; then
+        dest="${DATADIR}/checks"
+        mkdir -p "$dest"
+    fi
+    command -v curl >/dev/null 2>&1 || {
+        log "需要 curl 才能下载检测脚本"
+        return 1
+    }
+    for name in common.sh clock.sh disk.sh ports.sh firewall.sh peers.sh sync.sh seal.sh ai.sh run.sh; do
+        if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            -o "${dest}/${name}" "${SCRIPT_RAW}/checks/${name}?t=$(date +%s)"; then
+            if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+                -o "${dest}/${name}" "${SCRIPT_PAGES}/checks/${name}?t=$(date +%s)"; then
+                log "下载检测脚本失败: checks/${name}"
+                return 1
+            fi
+        fi
+        chmod 755 "${dest}/${name}" 2>/dev/null || true
+    done
+    if [[ ! -f "${home}/setup_firewall.sh" ]]; then
+        curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            -o "${home}/setup_firewall.sh" "${SCRIPT_RAW}/setup_firewall.sh?t=$(date +%s)" || true
+    fi
+    CHECK_DIR="$dest"
+}
+
+run_server_checks() {
+    local mode="${1:-}"
+    ensure_check_scripts || return 1
+    if [[ "$mode" == "--fix" ]]; then
+        bash "${CHECK_DIR}/run.sh" --fix
+    else
+        bash "${CHECK_DIR}/run.sh"
+    fi
+}
+
+clock_ready() {
+    ensure_check_scripts || return 1
+    bash "${CHECK_DIR}/clock.sh" --fix
+}
+
+bring_online() {
+    ensure_static_peers || return 1
+    wait_chain_sync || return 1
+    if ! clock_ready; then
+        log "时钟检查未通过，本次不入席"
+        return 1
+    fi
+    join_validator
+}
+
 start_geth() {
     local geth pid
     case "$GCMODE" in
@@ -833,8 +1377,14 @@ start_geth() {
     save_node_conf
     if pid=$(running_pid); then
         log "geth 已在运行 (PID ${pid})"
+        if ! bring_online; then
+            apply_firewall || true
+            run_server_checks --fix || true
+            return 1
+        fi
         apply_firewall
-        return 0
+        run_server_checks --fix
+        return $?
     fi
     log "启动 Pantanal 公链节点 (${OS_ID}, $(mode_label))"
     console_args || return 1
@@ -905,8 +1455,21 @@ start_geth() {
         -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' 2>/dev/null || true)
     [[ -n "$peers" ]] && log "对端: ${peers}"
     [[ -n "$block" ]] && log "区块: ${block}"
+    if ! bring_online; then
+        apply_firewall || true
+        run_server_checks --fix || true
+        return 1
+    fi
+    peers=$(curl -fsS -m 2 -X POST "http://${HTTP_ADDR}:${HTTP_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}' 2>/dev/null || true)
+    block=$(curl -fsS -m 2 -X POST "http://${HTTP_ADDR}:${HTTP_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' 2>/dev/null || true)
+    [[ -n "$peers" ]] && log "对端: ${peers}"
+    [[ -n "$block" ]] && log "区块: ${block}"
     apply_firewall
-    return 0
+    run_server_checks --fix
 }
 
 apply_firewall() {
@@ -1015,6 +1578,7 @@ show_status() {
     fi
     log "数据目录: ${DATADIR}"
     log "日志: ${LOG_FILE}"
+    run_server_checks || true
 }
 
 monitor() {
@@ -1027,11 +1591,16 @@ monitor() {
         log "已覆盖新版本，正在重启"
         stop_geth
         start_geth
-        return 0
+        return $?
     fi
     if running_pid >/dev/null; then
         log "geth 运行正常 (PID $(running_pid))"
-        return 0
+        if ! bring_online; then
+            run_server_checks --fix || true
+            return 1
+        fi
+        run_server_checks --fix
+        return $?
     fi
     log "geth 未运行，正在启动"
     start_geth
@@ -1063,16 +1632,22 @@ start_command() {
             stop_geth
         fi
         start_geth
-        return 0
+        return $?
     fi
     if [[ -n "$mode" && ( "$prev_gc" != "$GCMODE" || "$prev_sealer" != "$SEALER" || "$before_key" != "$after_key" ) ]]; then
         log "部署模式已变更，正在重启"
         stop_geth
         start_geth
-        return 0
+        return $?
     fi
     log "geth 已在运行，且已是最新版本 (PID $(running_pid))"
+    if ! bring_online; then
+        apply_firewall || true
+        run_server_checks --fix || true
+        return 1
+    fi
     apply_firewall
+    run_server_checks --fix
 }
 
 guide_install() {
@@ -1088,7 +1663,7 @@ guide_install() {
     if [[ "$GETH_UPDATED" == 1 ]]; then
         stop_geth
         start_geth
-        return 0
+        return $?
     fi
     local choice
     if running_pid >/dev/null; then
@@ -1100,7 +1675,14 @@ guide_install() {
             start_geth
         else
             log "已保存部署模式：$(mode_label)。当前进程保持运行，下次启动时生效"
+            if ! bring_online; then
+                apply_firewall || true
+                run_server_checks --fix || true
+                return 1
+            fi
             apply_firewall
+            run_server_checks --fix
+            return $?
         fi
         return 0
     fi
@@ -1140,13 +1722,19 @@ guide_start() {
     if [[ "$GETH_UPDATED" == 1 ]]; then
         stop_geth
         start_geth
-        return 0
+        return $?
     fi
     if running_pid >/dev/null; then
         if [[ "$reconfigured" == 0 ]]; then
             log "geth 正在运行 (PID $(running_pid))"
+            if ! bring_online; then
+                apply_firewall || true
+                run_server_checks --fix || true
+                return 1
+            fi
             apply_firewall
-            return 0
+            run_server_checks --fix
+            return $?
         fi
         choice=$(prompt_choice "geth 正在运行。本次选择：$(mode_label)" \
             "保持运行" \
@@ -1156,7 +1744,14 @@ guide_start() {
             start_geth
         else
             log "已保存部署模式：$(mode_label)。当前进程保持运行，下次启动时生效"
+            if ! bring_online; then
+                apply_firewall || true
+                run_server_checks --fix || true
+                return 1
+            fi
             apply_firewall
+            run_server_checks --fix
+            return $?
         fi
         return 0
     fi
@@ -1171,6 +1766,7 @@ interactive_menu() {
             "启动已安装的节点" \
             "停止" \
             "查看状态" \
+            "检测并修复" \
             "退出")
         case "$choice" in
             1)
@@ -1193,7 +1789,12 @@ interactive_menu() {
                     log "查看节点状态失败"
                 fi
                 ;;
-            5) return 0 ;;
+            5)
+                if ! run_server_checks --fix; then
+                    log "检测发现仍未修复的问题"
+                fi
+                ;;
+            6) return 0 ;;
         esac
         printf '\n' >/dev/tty
     done
@@ -1220,7 +1821,9 @@ Pantanal 公链节点
                       带 mode 且与正在运行的模式不同时，先停止再按新模式启动
                       有新版本时先覆盖再重启
   stop                停止节点
-  status              查看进程、部署模式和链 ID
+  status              查看进程、部署模式和链 ID，并做只读检测
+  check               检测本机时钟、磁盘、端口、防火墙、对端、同步、出块和 AI
+  check --fix         检测并自动修复本机能修的问题
   monitor             巡检。有新版本时覆盖并重启，退出后按上次的部署模式拉起
   help                显示此说明
 
@@ -1237,6 +1840,10 @@ Pantanal 公链节点
 PANTANAL_SEALER_ACCOUNT=skip 表示跳过创建账户。已有合法的 sealer.key 时直接使用。
 未跳过且没有可用私钥时，出块模式不启动节点。私钥不进入命令行，也不写入 geth.log。
 同步节点和归档节点不加载密封密钥。
+节点 RPC 返回 chainId 0x462 之后，脚本探测 node1 至 node21 的 Discovery 应答，经 IPC 静态连接这些 bootnode，并等待本机跟上区块。
+检测脚本在 checks/ 。同目录没有这些文件时，从 GitHub 下载。时钟检查要求本机 NTP 已同步，并且现网块时间与本机相差不超过 10 秒。时钟未通过时不入席。
+出块模式在同步完成且时钟检查通过后，用 sealer.key 调用 pantanal-node-agent 质押并登记节点，再申请入席。默认登记为普通节点，质押 200 万 PAN。PANTANAL_NODE_TYPE=super 时登记为超级节点，质押 500 万 PAN。
+私钥只通过密钥文件交给 pantanal-node-agent，不进入命令行。
 
 部署时必须设置手机控制台口令，至少 8 个字符。
 控制台只绑定 127.0.0.1:${CONSOLE_PORT}，不接受外网连接。
@@ -1275,6 +1882,13 @@ main() {
             ;;
         status)
             show_status
+            ;;
+        check)
+            if [[ "${2:-}" == "--fix" ]]; then
+                run_server_checks --fix
+            else
+                run_server_checks
+            fi
             ;;
         monitor)
             monitor

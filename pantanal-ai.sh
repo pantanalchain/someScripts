@@ -16,6 +16,9 @@ set -euo pipefail
 
 RELEASE_BASE="https://github.com/pantanalchain/someScripts/releases/latest/download"
 RELEASE_API="https://api.github.com/repos/pantanalchain/someScripts/releases/latest"
+SCRIPT_RAW="https://raw.githubusercontent.com/pantanalchain/someScripts/main"
+SCRIPT_PAGES="https://pantanalchain.github.io/someScripts"
+CHECK_DIR=""
 GATEWAY_PORT=8787
 AGENT_PORT=8788
 RPC_URL="http://127.0.0.1:8545"
@@ -1277,6 +1280,113 @@ rpc_result() {
         | awk -F'"result":"' 'NF>1{split($2,a,"\""); print a[1]; exit}'
 }
 
+node_agent_ready() {
+    local bin="$1" help
+    help=$("$bin" -h 2>&1 || true)
+    [[ "$help" == *"worker-key-file"* && "$help" == *"seat"* ]]
+}
+
+worker_ready_rpc() {
+    local addr="$1"
+    python3 - "$RPC_URL" "$addr" <<'PY'
+import json, sys, urllib.request
+
+def keccak256(data: bytes) -> bytes:
+    def rot(x, n):
+        return ((x << n) | (x >> (64 - n))) & 0xFFFFFFFFFFFFFFFF
+    rc = [0x0000000000000001,0x0000000000008082,0x800000000000808A,0x8000000080008000,0x000000000000808B,0x0000000080000001,0x8000000080008081,0x8000000000008009,0x000000000000008A,0x0000000000000088,0x0000000080008009,0x000000008000000A,0x000000008000808B,0x800000000000008B,0x8000000000008089,0x8000000000008003,0x8000000000008002,0x8000000000000080,0x000000000000800A,0x800000008000000A,0x8000000080008081,0x8000000000008080,0x0000000080000001,0x8000000080008008]
+    r = [[0,36,3,41,18],[1,44,10,45,2],[62,6,43,15,61],[28,55,25,21,56],[27,20,39,8,14]]
+    st = [0]*25
+    buf = bytearray(data); buf.append(0x01)
+    while len(buf)%136 != 135: buf.append(0)
+    buf.append(0x80)
+    for off in range(0,len(buf),136):
+        for i in range(17):
+            st[i] ^= int.from_bytes(buf[off+i*8:off+i*8+8],'little')
+        for rnd in range(24):
+            c=[st[x]^st[x+5]^st[x+10]^st[x+15]^st[x+20] for x in range(5)]
+            d=[c[(x-1)%5]^rot(c[(x+1)%5],1) for x in range(5)]
+            for i in range(25): st[i]^=d[i%5]
+            b=[0]*25
+            for y in range(5):
+                for x in range(5):
+                    b[y+5*((2*x+3*y)%5)] = rot(st[x+5*y], r[x][y])
+            for y in range(5):
+                for x in range(5):
+                    st[x+5*y] = b[x+5*y] ^ ((~b[(x+1)%5+5*y]) & b[(x+2)%5+5*y])
+            st[0]^=rc[rnd]
+    return b''.join(x.to_bytes(8,'little') for x in st[:4])
+
+def call(rpc, to, data):
+    req = urllib.request.Request(rpc, data=json.dumps({"jsonrpc":"2.0","method":"eth_call","params":[{"to":to,"data":data},"latest"],"id":1}).encode(), headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.load(resp).get("result") or "0x"
+
+rpc, addr = sys.argv[1], sys.argv[2].lower().replace("0x","")
+arg = addr.rjust(64, "0")
+super_sel = keccak256(b"isActiveSuper(address)").hex()[:8]
+node_sel = keccak256(b"getNode(address)").hex()[:8]
+if int(call(rpc, "0x0000000000000000000000000000000000000600", "0x"+super_sel+arg), 16) == 1:
+    raise SystemExit(0)
+raw = call(rpc, "0x0000000000000000000000000000000000000600", "0x"+node_sel+arg)
+raw = raw[2:]
+if len(raw) < 64*6:
+    raise SystemExit(1)
+node = raw[24:64]
+worker = int(raw[64*3:64*4], 16)
+status = int(raw[64*4:64*5], 16)
+if node != "0"*40 and worker == 1 and status == 0:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+ensure_worker_ready() {
+    local agent="$1" addr="$2" status node_type stake public_ip
+    if worker_ready_rpc "$addr"; then
+        return 0
+    fi
+    if node_agent_ready "$agent"; then
+        status=$("$agent" -cmd node-status -rpc "$RPC_URL" -worker-key-file "$SEALER_KEY_FILE") || return 1
+        if [[ "$status" == *"worker=true"* ]]; then
+            return 0
+        fi
+        node_type="${PANTANAL_NODE_TYPE:-regular}"
+        if [[ "$node_type" == super ]]; then
+            stake="5000000000000000000000000"
+        else
+            node_type=regular
+            stake="2000000000000000000000000"
+        fi
+        public_ip="$PUBLIC_IP"
+        if [[ -z "$public_ip" ]]; then
+            public_ip=$(detect_public_ip || true)
+        fi
+        if [[ "$status" != *"registered=true"* ]]; then
+            [[ -n "$public_ip" ]] || {
+                log "没有可用的公网 IP，不能登记节点"
+                return 1
+            }
+            log "密封地址 ${addr} 还不是 AI worker，先质押并登记节点"
+            if [[ "$node_type" == super ]]; then
+                "$agent" -cmd register-node -rpc "$RPC_URL" -worker-key-file "$SEALER_KEY_FILE" \
+                    -public-url "http://${public_ip}" -node-type super -ai-worker=true -stake "$stake" || return 1
+            else
+                "$agent" -cmd register-node -rpc "$RPC_URL" -worker-key-file "$SEALER_KEY_FILE" \
+                    -public-url "http://${public_ip}" -node-type regular -ai-worker=true -stake "$stake" || return 1
+            fi
+        fi
+        "$agent" -cmd seat -rpc "$RPC_URL" -worker-key-file "$SEALER_KEY_FILE" || return 1
+        if worker_ready_rpc "$addr"; then
+            return 0
+        fi
+        log "密封地址 ${addr} 仍不是可登记的 AI worker"
+        return 1
+    fi
+    log "密封地址 ${addr} 还不是可登记的 AI worker，当前 pantanal-node-agent 不能补做节点登记"
+    return 1
+}
+
 register_on_chain() {
     local endpoint agent pid block balance addr
     agent=$(ai_bin pantanal-node-agent) || {
@@ -1308,6 +1418,9 @@ register_on_chain() {
         log "密封地址 ${addr} 余额为 0，不能支付登记交易"
         return 1
     fi
+    if ! ensure_worker_ready "$agent" "$addr"; then
+        return 1
+    fi
     log "登记 AI 提供商 ${endpoint}"
     "$agent" -cmd register -rpc "$RPC_URL" -public-url "$endpoint" \
         -worker-key-file "$SEALER_KEY_FILE" -passphrase-file "$PASS_FILE" \
@@ -1315,6 +1428,59 @@ register_on_chain() {
         -price-in 1000000000000000 -price-out 2000000000000000 || return 1
     register_models "$agent" "$RPC_URL" "$SEALER_KEY_FILE" "$pid" || return 1
     log "链上已登记 AI 提供商 ${endpoint}"
+}
+
+ensure_check_scripts() {
+    local home dest name
+    home=$(cd "$(dirname "$0")" && pwd)
+    if [[ -f "${home}/checks/run.sh" && -f "${home}/checks/common.sh" ]]; then
+        CHECK_DIR="${home}/checks"
+        return 0
+    fi
+    dest="${home}/checks"
+    if ! mkdir -p "$dest" 2>/dev/null; then
+        dest="${DATADIR}/checks"
+        mkdir -p "$dest"
+    fi
+    command -v curl >/dev/null 2>&1 || {
+        log "需要 curl 才能下载检测脚本"
+        return 1
+    }
+    for name in common.sh clock.sh disk.sh ports.sh firewall.sh peers.sh sync.sh seal.sh ai.sh run.sh; do
+        if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+            -o "${dest}/${name}" "${SCRIPT_RAW}/checks/${name}?t=$(date +%s)"; then
+            if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
+                -o "${dest}/${name}" "${SCRIPT_PAGES}/checks/${name}?t=$(date +%s)"; then
+                log "下载检测脚本失败: checks/${name}"
+                return 1
+            fi
+        fi
+        chmod 755 "${dest}/${name}" 2>/dev/null || true
+    done
+    CHECK_DIR="$dest"
+}
+
+run_server_checks() {
+    local mode="${1:-}"
+    ensure_check_scripts || return 1
+    if [[ "$mode" == "--fix" ]]; then
+        bash "${CHECK_DIR}/run.sh" --fix
+    else
+        bash "${CHECK_DIR}/run.sh"
+    fi
+}
+
+repair_ai_if_needed() {
+    local gw agent
+    gw=$(health_code "$GATEWAY_PORT")
+    agent=$(health_code "$AGENT_PORT")
+    if [[ "$gw" == "200" && "$agent" == "200" ]]; then
+        return 0
+    fi
+    log "AI 健康检查未通过，正在按已保存配置重新拉起"
+    load_ai_conf
+    fill_empty_defaults || return 1
+    start_command
 }
 
 launch_ai() {
@@ -1326,7 +1492,8 @@ launch_ai() {
         log "AI 服务已在运行 (Gateway PID $(running_pid "$GATEWAY_PID"), Node Agent PID $(running_pid "$AGENT_PID"))"
         register_on_chain || return 1
         finish_public
-        return
+        run_server_checks --fix
+        return $?
     fi
     if ai_running || running_pid "$GATEWAY_PID" >/dev/null || running_pid "$AGENT_PID" >/dev/null; then
         stop_ai
@@ -1347,6 +1514,7 @@ launch_ai() {
     log "RPC: ${RPC_URL}"
     log "日志: ${GATEWAY_LOG} ${AGENT_LOG}"
     finish_public
+    run_server_checks --fix
 }
 
 finish_public() {
@@ -1446,6 +1614,7 @@ show_status() {
     log "数据目录: ${DATADIR}"
     log "Gateway 日志: ${GATEWAY_LOG}"
     log "Node Agent 日志: ${AGENT_LOG}"
+    run_server_checks || true
 }
 
 monitor() {
@@ -1500,6 +1669,7 @@ interactive_menu() {
             "启动已安装的 AI 服务" \
             "停止" \
             "查看状态" \
+            "检测并修复" \
             "退出")
         case "$choice" in
             1)
@@ -1522,7 +1692,15 @@ interactive_menu() {
                     log "查看 AI 状态失败"
                 fi
                 ;;
-            5) return 0 ;;
+            5)
+                if ! run_server_checks --fix; then
+                    repair_ai_if_needed || true
+                    if ! run_server_checks --fix; then
+                        log "检测发现仍未修复的问题"
+                    fi
+                fi
+                ;;
+            6) return 0 ;;
         esac
         printf '\n' >/dev/tty
     done
@@ -1542,7 +1720,9 @@ Pantanal AI 服务
   install             安装并启动。终端中运行且不带其他参数时进入选择菜单
   start               沿用已保存的提供商、模型和密钥启动
   stop                停止 Gateway、Node Agent 和结算伴随进程
-  status              查看进程、/healthz 和密钥文件是否可用
+  status              查看进程、/healthz 和密钥文件是否可用，并做只读检测
+  check               检测本机时钟、磁盘、端口、防火墙、对端、同步、出块和 AI
+  check --fix         检测并自动修复本机能修的问题
   monitor             巡检。有新版本时覆盖并重启，退出后按已保存的配置拉起
   help                显示此说明
 
@@ -1603,6 +1783,17 @@ main() {
             ;;
         status)
             show_status
+            ;;
+        check)
+            if [[ "${2:-}" == "--fix" ]]; then
+                if ! run_server_checks --fix; then
+                    repair_ai_if_needed || true
+                    run_server_checks --fix
+                    return $?
+                fi
+            else
+                run_server_checks
+            fi
             ;;
         monitor)
             monitor
