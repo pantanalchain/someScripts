@@ -665,7 +665,12 @@ download_release() {
     DL_DIR=$(mktemp -d)
     archive="${DL_DIR}/${asset}"
     log "下载最新 AI 程序: ${RELEASE_BASE}/${asset}"
-    curl -fL --retry 3 --retry-delay 2 -o "$archive" "${RELEASE_BASE}/${asset}"
+    if ! curl -fL --retry 3 --retry-delay 2 -o "$archive" "${RELEASE_BASE}/${asset}"; then
+        rm -rf "$DL_DIR"
+        DL_DIR=""
+        log "下载 AI 发布包失败: ${RELEASE_BASE}/${asset}"
+        return 1
+    fi
     case "$asset" in
         *.tar.gz) tar -xzf "$archive" -C "$DL_DIR" ;;
         *.zip)
@@ -677,6 +682,11 @@ download_release() {
             fi
             ;;
     esac
+    local nested=""
+    nested=$(find "$DL_DIR" -type f -name program.tar.gz | head -n 1 || true)
+    if [[ -n "$nested" ]]; then
+        tar -xzf "$nested" -C "$DL_DIR"
+    fi
 }
 
 build_ai_from_source() {
@@ -728,7 +738,13 @@ sync_ai() {
         log "无法查询最新 Release，继续使用已安装的 AI 程序"
         return 0
     fi
-    download_release "$asset"
+    if ! download_release "$asset"; then
+        if ai_installed; then
+            log "无法下载 AI 发布包，继续使用已安装的 AI 程序"
+            return 0
+        fi
+        return 1
+    fi
     for name in "${AI_NAMES[@]}"; do
         found=""
         while IFS= read -r candidate; do
@@ -805,7 +821,10 @@ stop_ai() {
 worker_address() {
     local bin
     clear_secret_env
-    bin=$(ai_bin pantanal-node-agent)
+    bin=$(ai_bin pantanal-node-agent) || {
+        log "未安装 pantanal-node-agent"
+        return 1
+    }
     "$bin" -cmd address -worker-key-file "$SEALER_KEY_FILE"
 }
 
@@ -1250,8 +1269,16 @@ register_models() {
     done
 }
 
+rpc_result() {
+    local method="$1" params="${2:-[]}"
+    curl -fsS -m 5 -X POST "$RPC_URL" \
+        -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"method\":\"${method}\",\"params\":${params},\"id\":1}" 2>/dev/null \
+        | awk -F'"result":"' 'NF>1{split($2,a,"\""); print a[1]; exit}'
+}
+
 register_on_chain() {
-    local endpoint agent pid
+    local endpoint agent pid block balance addr
     agent=$(ai_bin pantanal-node-agent) || {
         log "未安装 pantanal-node-agent"
         return 1
@@ -1262,6 +1289,25 @@ register_on_chain() {
         log "没有可对外登记的 Gateway 地址"
         return 1
     }
+    block=$(rpc_result eth_blockNumber) || true
+    if [[ ! "$block" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        log "本机 RPC 没有返回区块高度，不能登记 AI 提供商"
+        return 1
+    fi
+    if [[ "$block" == "0x0" ]]; then
+        log "本机高度仍是 0，链还没有同步或出块，不能登记 AI 提供商"
+        return 1
+    fi
+    addr=$(worker_address) || return 1
+    balance=$(rpc_result eth_getBalance "[\"${addr}\",\"latest\"]") || true
+    if [[ ! "$balance" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        log "本机 RPC 没有返回密封地址余额，不能登记 AI 提供商"
+        return 1
+    fi
+    if [[ "$balance" == "0x0" ]]; then
+        log "密封地址 ${addr} 余额为 0，不能支付登记交易"
+        return 1
+    fi
     log "登记 AI 提供商 ${endpoint}"
     "$agent" -cmd register -rpc "$RPC_URL" -public-url "$endpoint" \
         -worker-key-file "$SEALER_KEY_FILE" -passphrase-file "$PASS_FILE" \
@@ -1314,7 +1360,7 @@ finish_public() {
 install_ai() {
     local interactive="${1:-}"
     configure_ai "$interactive" || return 1
-    sync_ai
+    sync_ai || return 1
     launch_ai
 }
 
@@ -1336,7 +1382,7 @@ start_command() {
     }
     ensure_sealer || return 1
     clear_secret_env
-    sync_ai
+    sync_ai || return 1
     launch_ai
 }
 
@@ -1420,7 +1466,7 @@ monitor() {
     }
     ensure_sealer || return 1
     clear_secret_env
-    sync_ai
+    sync_ai || return 1
     if [[ "$AI_UPDATED" == 1 ]]; then
         log "已覆盖新版本，正在重启"
         stop_ai
@@ -1456,10 +1502,26 @@ interactive_menu() {
             "查看状态" \
             "退出")
         case "$choice" in
-            1) install_ai interactive || true ;;
-            2) guide_start || true ;;
-            3) stop_ai || true ;;
-            4) show_status || true ;;
+            1)
+                if ! install_ai interactive; then
+                    log "安装或更新 AI 服务失败"
+                fi
+                ;;
+            2)
+                if ! guide_start; then
+                    log "启动 AI 服务失败"
+                fi
+                ;;
+            3)
+                if ! stop_ai; then
+                    log "停止 AI 服务失败"
+                fi
+                ;;
+            4)
+                if ! show_status; then
+                    log "查看 AI 状态失败"
+                fi
+                ;;
             5) return 0 ;;
         esac
         printf '\n' >/dev/tty

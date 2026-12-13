@@ -22,7 +22,7 @@ HTTP_PORT=8545
 HTTP_API="eth,net,web3"
 WS_PORT=8555
 CONSOLE_PORT=8790
-GENESIS_MARK="2111d2e47682ea501ab1458448da9afbc3b463693bc45a8d4597b53598dc7676"
+GENESIS_MARK="3bdfe7a49e685ec63b819dc4d17323c4c292a0b545e5a7f3507d45a850c5c1c8"
 
 GETH_UPDATED=0
 GCMODE=full
@@ -191,8 +191,44 @@ geth_path() {
     fi
 }
 
+read_geth_genesis() {
+    local bin="$1" dir pid hash="" i
+    command -v curl >/dev/null 2>&1 || return 1
+    dir=$(mktemp -d)
+    "$bin" --Pantanal --datadir "$dir" --port 0 --http --http.addr 127.0.0.1 \
+        --http.port 18545 --http.api eth --maxpeers 0 --nodiscover --ipcdisable \
+        --authrpc.port 18551 >/dev/null 2>&1 &
+    pid=$!
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        hash=$(curl -fsS -m 1 -X POST "http://127.0.0.1:18545" \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["0x0",false],"id":1}' 2>/dev/null \
+            | awk -F'"hash":"' 'NF>1{split($2,a,"\""); print a[1]; exit}' || true)
+        if [[ "$hash" =~ ^0x[0-9a-fA-F]{64}$ ]]; then
+            break
+        fi
+        hash=""
+        sleep 1
+    done
+    kill "$pid" 2>/dev/null || true
+    for i in 1 2 3 4 5; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -rf "$dir"
+    [[ "$hash" =~ ^0x[0-9a-fA-F]{64}$ ]] || return 1
+    printf '%s\n' "$hash"
+}
+
 geth_has_genesis() {
-    grep -a -q "$GENESIS_MARK" "$1"
+    local hash
+    [[ -n "$1" && -x "$1" ]] || return 1
+    if grep -a -q "$GENESIS_MARK" "$1"; then
+        return 0
+    fi
+    hash=$(read_geth_genesis "$1") || return 1
+    [[ "${hash#0x}" == "$GENESIS_MARK" ]]
 }
 
 resolve_geth() {
@@ -617,6 +653,11 @@ download_release() {
             fi
             ;;
     esac
+    local nested=""
+    nested=$(find "$DL_DIR" -type f -name program.tar.gz | head -n 1 || true)
+    if [[ -n "$nested" ]]; then
+        tar -xzf "$nested" -C "$DL_DIR"
+    fi
     while IFS= read -r candidate; do
         bin=$candidate
         break
@@ -672,6 +713,17 @@ sync_geth() {
         return 0
     fi
     download_release "$asset"
+    if ! geth_has_genesis "$DL_BIN"; then
+        log "发布包不是当前创世的 geth。需要创世哈希 0x${GENESIS_MARK} 的程序"
+        rm -rf "$DL_DIR"
+        DL_DIR=""
+        if resolve_geth >/dev/null; then
+            log "继续使用已找到的当前创世 geth"
+            return 0
+        fi
+        log "没有当前创世的 geth。发布包不能用于当前创世。"
+        return 1
+    fi
     new_commit=$(binary_commit "$DL_BIN" || true)
     new_version=$(binary_version "$DL_BIN" || true)
     if [[ -n "$installed" && -n "$old_commit" && "$old_commit" == "$new_commit" ]]; then
@@ -764,7 +816,10 @@ start_geth() {
         return 1
     fi
     if ! geth=$(resolve_geth); then
-        sync_geth
+        if ! sync_geth; then
+            log "没有当前创世的 geth，节点未启动"
+            return 1
+        fi
         geth=$(geth_path) || {
             log "没有找到 geth"
             return 1
@@ -818,19 +873,40 @@ start_geth() {
     pid=$!
     printf '%s\n' "$pid" > "$PID_FILE"
     disown "$pid" 2>/dev/null || true
-    sleep 3
-    if kill -0 "$pid" 2>/dev/null; then
-        write_run_mode
-        log "geth 已启动 (PID ${pid})"
-        log "数据目录: ${DATADIR}"
-        log "P2P: ${P2P_PORT}"
-        log "HTTP: http://${HTTP_ADDR}:${HTTP_PORT}"
-        log "日志: ${LOG_FILE}"
-        apply_firewall
-        return 0
+    local i chain peers block
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            log "geth 启动失败，查看日志: ${LOG_FILE}"
+            return 1
+        fi
+        chain=$(curl -fsS -m 2 -X POST "http://${HTTP_ADDR}:${HTTP_PORT}" \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' 2>/dev/null || true)
+        if [[ "$chain" == *'"result":"0x462"'* ]]; then
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$chain" != *'"result":"0x462"'* ]]; then
+        log "geth 已拉起，但本机 RPC 没有返回 chainId 0x462。查看日志: ${LOG_FILE}"
+        return 1
     fi
-    log "geth 启动失败，查看日志: ${LOG_FILE}"
-    return 1
+    write_run_mode
+    log "geth 已启动 (PID ${pid})"
+    log "数据目录: ${DATADIR}"
+    log "P2P: ${P2P_PORT}"
+    log "HTTP: http://${HTTP_ADDR}:${HTTP_PORT}"
+    log "日志: ${LOG_FILE}"
+    peers=$(curl -fsS -m 2 -X POST "http://${HTTP_ADDR}:${HTTP_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}' 2>/dev/null || true)
+    block=$(curl -fsS -m 2 -X POST "http://${HTTP_ADDR}:${HTTP_PORT}" \
+        -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' 2>/dev/null || true)
+    [[ -n "$peers" ]] && log "对端: ${peers}"
+    [[ -n "$block" ]] && log "区块: ${block}"
+    apply_firewall
+    return 0
 }
 
 apply_firewall() {
@@ -878,7 +954,10 @@ install_node() {
         return 1
     fi
     save_node_conf
-    sync_geth
+    if ! sync_geth; then
+        log "没有当前创世的 geth，节点未启动"
+        return 1
+    fi
     stop_geth
     start_geth
 }
@@ -940,7 +1019,10 @@ show_status() {
 
 monitor() {
     load_node_conf
-    sync_geth
+    if ! sync_geth; then
+        log "没有当前创世的 geth，节点未启动"
+        return 1
+    fi
     if [[ "$GETH_UPDATED" == 1 ]]; then
         log "已覆盖新版本，正在重启"
         stop_geth
@@ -972,7 +1054,10 @@ start_command() {
         save_node_conf
     fi
     after_key=$(file_sha "${DATADIR}/sealer.key")
-    sync_geth
+    if ! sync_geth; then
+        log "没有当前创世的 geth，节点未启动"
+        return 1
+    fi
     if [[ "$GETH_UPDATED" == 1 ]] || ! running_pid >/dev/null; then
         if running_pid >/dev/null; then
             stop_geth
@@ -996,7 +1081,10 @@ guide_install() {
     configure_sealer_interactive || return 1
     require_console_password
     save_node_conf
-    sync_geth
+    if ! sync_geth; then
+        log "没有当前创世的 geth，节点未启动"
+        return 1
+    fi
     if [[ "$GETH_UPDATED" == 1 ]]; then
         stop_geth
         start_geth
@@ -1045,7 +1133,10 @@ guide_start() {
         save_node_conf
         reconfigured=1
     fi
-    sync_geth
+    if ! sync_geth; then
+        log "没有当前创世的 geth，节点未启动"
+        return 1
+    fi
     if [[ "$GETH_UPDATED" == 1 ]]; then
         stop_geth
         start_geth
@@ -1082,10 +1173,26 @@ interactive_menu() {
             "查看状态" \
             "退出")
         case "$choice" in
-            1) guide_install ;;
-            2) guide_start ;;
-            3) stop_geth ;;
-            4) show_status ;;
+            1)
+                if ! guide_install; then
+                    log "安装或更新节点失败"
+                fi
+                ;;
+            2)
+                if ! guide_start; then
+                    log "启动节点失败"
+                fi
+                ;;
+            3)
+                if ! stop_geth; then
+                    log "停止节点失败"
+                fi
+                ;;
+            4)
+                if ! show_status; then
+                    log "查看节点状态失败"
+                fi
+                ;;
             5) return 0 ;;
         esac
         printf '\n' >/dev/tty
@@ -1139,7 +1246,7 @@ PANTANAL_SEALER_ACCOUNT=skip 表示跳过创建账户。已有合法的 sealer.k
 口令不进入命令行，也不写入 geth.log。
 节点启动后执行同目录的 setup_firewall.sh。同目录没有该文件时下载 ${FIREWALL_URL}。
 Ubuntu 与 Debian 使用 ufw，Fedora、RHEL 及兼容系统使用 firewalld，macOS 使用应用程序防火墙，Windows 使用 Windows 防火墙。
-放行 SSH、80、443 与 P2P 30303-30309。已经启用的 ufw 只追加这些规则。
+放行 SSH、80、443 与 P2P 30303。已经启用的 ufw 只追加这些规则。
 EOF
 }
 
