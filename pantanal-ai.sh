@@ -667,6 +667,48 @@ place_bin() {
     log "已安装 ${dest}"
 }
 
+unpack_ai_archive() {
+    local archive="$1" dir="$2" nested
+    case "$archive" in
+        *.tar.gz) tar -xzf "$archive" -C "$dir" ;;
+        *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -qo "$archive" -d "$dir"
+            else
+                require_python
+                python3 -m zipfile -e "$archive" "$dir"
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+    nested=$(find "$dir" -type f -name program.tar.gz | head -n 1 || true)
+    if [[ -n "$nested" ]]; then
+        tar -xzf "$nested" -C "$dir"
+    fi
+}
+
+dir_node_agent() {
+    find "$1" -type f \( -name pantanal-node-agent -o -name pantanal-node-agent.exe \) | head -n 1 || true
+}
+
+dir_agent_ready() {
+    local found help
+    found=$(dir_node_agent "$1")
+    [[ -n "$found" ]] || return 1
+    help=$("$found" -h 2>&1 || true)
+    [[ "$help" == *"worker-key-file"* && "$help" == *"seat"* ]]
+}
+
+fetch_repo_ai_archive() {
+    local dir="$1" asset archive
+    [[ "$OS_FAMILY" == linux && "$ARCH" == amd64 ]] || return 1
+    asset="pantanal-ai-linux-amd64.tar.gz"
+    archive="${dir}/${asset}"
+    log "改下仓库中的 AI 程序: ${SCRIPT_RAW}/${asset}"
+    curl -fL --retry 3 --retry-delay 2 -o "$archive" "${SCRIPT_RAW}/${asset}?t=$(date +%s)" || return 1
+    unpack_ai_archive "$archive" "$dir"
+}
+
 download_release() {
     local asset="$1" archive
     command -v curl >/dev/null 2>&1 || {
@@ -679,24 +721,47 @@ download_release() {
     if ! curl -fL --retry 3 --retry-delay 2 -o "$archive" "${RELEASE_BASE}/${asset}"; then
         rm -rf "$DL_DIR"
         DL_DIR=""
-        log "下载 AI 发布包失败: ${RELEASE_BASE}/${asset}"
-        return 1
-    fi
-    case "$asset" in
-        *.tar.gz) tar -xzf "$archive" -C "$DL_DIR" ;;
-        *.zip)
-            if command -v unzip >/dev/null 2>&1; then
-                unzip -qo "$archive" -d "$DL_DIR"
-            else
-                require_python
-                python3 -m zipfile -e "$archive" "$DL_DIR"
+        if [[ "$OS_FAMILY" == linux && "$ARCH" == amd64 ]]; then
+            DL_DIR=$(mktemp -d)
+            if ! fetch_repo_ai_archive "$DL_DIR"; then
+                rm -rf "$DL_DIR"
+                DL_DIR=""
+                log "下载 AI 发布包失败: ${RELEASE_BASE}/${asset}"
+                return 1
             fi
-            ;;
-    esac
-    local nested=""
-    nested=$(find "$DL_DIR" -type f -name program.tar.gz | head -n 1 || true)
-    if [[ -n "$nested" ]]; then
-        tar -xzf "$nested" -C "$DL_DIR"
+        else
+            log "下载 AI 发布包失败: ${RELEASE_BASE}/${asset}"
+            return 1
+        fi
+    else
+        unpack_ai_archive "$archive" "$DL_DIR" || {
+            rm -rf "$DL_DIR"
+            DL_DIR=""
+            log "解开 AI 发布包失败"
+            return 1
+        }
+        if ! dir_agent_ready "$DL_DIR"; then
+            rm -rf "$DL_DIR"
+            DL_DIR=""
+            if [[ "$OS_FAMILY" == linux && "$ARCH" == amd64 ]]; then
+                DL_DIR=$(mktemp -d)
+                if ! fetch_repo_ai_archive "$DL_DIR"; then
+                    rm -rf "$DL_DIR"
+                    DL_DIR=""
+                    log "当前 pantanal-node-agent 不能用密钥文件执行 register-node 和 seat"
+                    return 1
+                fi
+            else
+                log "当前 pantanal-node-agent 不能用密钥文件执行 register-node 和 seat"
+                return 1
+            fi
+        fi
+    fi
+    if ! dir_agent_ready "$DL_DIR"; then
+        rm -rf "$DL_DIR"
+        DL_DIR=""
+        log "发布包中没有能用密钥文件执行 register-node 和 seat 的 pantanal-node-agent"
+        return 1
     fi
 }
 
@@ -731,7 +796,7 @@ build_ai_from_source() {
 }
 
 sync_ai() {
-    local asset meta name found
+    local asset meta name found agent
     AI_UPDATED=0
     if [[ -d "$CHAIN_ROOT/cmd/pantanal-gateway" ]]; then
         build_ai_from_source
@@ -741,13 +806,19 @@ sync_ai() {
     meta=$(remote_asset_meta "$asset" || true)
     if ai_installed && [[ -n "$meta" && -f "$STAMP_FILE" ]]; then
         if [[ "$(awk '{print $1, $2}' "$STAMP_FILE")" == "$meta" ]]; then
-            log "AI 程序已是最新版本"
-            return 0
+            agent=$(ai_bin pantanal-node-agent || true)
+            if [[ -n "$agent" ]] && node_agent_ready "$agent"; then
+                log "AI 程序已是最新版本"
+                return 0
+            fi
         fi
     fi
     if ai_installed && [[ -z "$meta" ]]; then
-        log "无法查询最新 Release，继续使用已安装的 AI 程序"
-        return 0
+        agent=$(ai_bin pantanal-node-agent || true)
+        if [[ -n "$agent" ]] && node_agent_ready "$agent"; then
+            log "无法查询最新 Release，继续使用已安装的 AI 程序"
+            return 0
+        fi
     fi
     if ! download_release "$asset"; then
         if ai_installed; then

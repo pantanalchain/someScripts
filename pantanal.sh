@@ -1139,8 +1139,49 @@ node_agent_ready() {
     [[ "$help" == *"worker-key-file"* && "$help" == *"seat"* ]]
 }
 
+unpack_ai_archive() {
+    local archive="$1" dir="$2" nested
+    case "$archive" in
+        *.tar.gz) tar -xzf "$archive" -C "$dir" ;;
+        *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -qo "$archive" -d "$dir"
+            else
+                python3 -m zipfile -e "$archive" "$dir"
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+    nested=$(find "$dir" -type f -name program.tar.gz | head -n 1 || true)
+    if [[ -n "$nested" ]]; then
+        tar -xzf "$nested" -C "$dir"
+    fi
+}
+
+dir_node_agent() {
+    find "$1" -type f \( -name pantanal-node-agent -o -name pantanal-node-agent.exe \) | head -n 1 || true
+}
+
+dir_agent_ready() {
+    local found help
+    found=$(dir_node_agent "$1")
+    [[ -n "$found" ]] || return 1
+    help=$("$found" -h 2>&1 || true)
+    [[ "$help" == *"worker-key-file"* && "$help" == *"seat"* ]]
+}
+
+fetch_repo_ai_archive() {
+    local dir="$1" asset archive
+    [[ "$OS_FAMILY" == linux && "$ARCH" == amd64 ]] || return 1
+    asset="pantanal-ai-linux-amd64.tar.gz"
+    archive="${dir}/${asset}"
+    log "改下仓库中的 AI 程序: ${SCRIPT_RAW}/${asset}"
+    curl -fL --retry 3 --retry-delay 2 -o "$archive" "${SCRIPT_RAW}/${asset}?t=$(date +%s)" || return 1
+    unpack_ai_archive "$archive" "$dir"
+}
+
 download_node_agent() {
-    local os ext asset archive dir nested found dest
+    local os ext asset archive dir found dest
     command -v curl >/dev/null 2>&1 || {
         log "需要 curl 才能下载 pantanal-node-agent"
         return 1
@@ -1157,27 +1198,44 @@ download_node_agent() {
     log "下载 pantanal-node-agent: ${RELEASE_BASE}/${asset}"
     if ! curl -fL --retry 3 --retry-delay 2 -o "$archive" "${RELEASE_BASE}/${asset}"; then
         rm -rf "$dir"
-        log "下载 AI 发布包失败"
-        return 1
-    fi
-    case "$asset" in
-        *.tar.gz) tar -xzf "$archive" -C "$dir" ;;
-        *.zip)
-            if command -v unzip >/dev/null 2>&1; then
-                unzip -qo "$archive" -d "$dir"
-            else
-                python3 -m zipfile -e "$archive" "$dir"
+        dir=""
+        if [[ "$OS_FAMILY" == linux && "$ARCH" == amd64 ]]; then
+            dir=$(mktemp -d)
+            if ! fetch_repo_ai_archive "$dir"; then
+                rm -rf "$dir"
+                log "下载 AI 发布包失败"
+                return 1
             fi
-            ;;
-    esac
-    nested=$(find "$dir" -type f -name program.tar.gz | head -n 1 || true)
-    if [[ -n "$nested" ]]; then
-        tar -xzf "$nested" -C "$dir"
+        else
+            log "下载 AI 发布包失败"
+            return 1
+        fi
+    else
+        unpack_ai_archive "$archive" "$dir" || {
+            rm -rf "$dir"
+            log "解开 AI 发布包失败"
+            return 1
+        }
+        if ! dir_agent_ready "$dir"; then
+            rm -rf "$dir"
+            dir=""
+            if [[ "$OS_FAMILY" == linux && "$ARCH" == amd64 ]]; then
+                dir=$(mktemp -d)
+                if ! fetch_repo_ai_archive "$dir"; then
+                    rm -rf "$dir"
+                    log "当前 pantanal-node-agent 不能用密钥文件执行 register-node 和 seat"
+                    return 1
+                fi
+            else
+                log "当前 pantanal-node-agent 不能用密钥文件执行 register-node 和 seat"
+                return 1
+            fi
+        fi
     fi
-    found=$(find "$dir" -type f \( -name pantanal-node-agent -o -name pantanal-node-agent.exe \) | head -n 1 || true)
-    if [[ -z "$found" ]]; then
+    found=$(dir_node_agent "$dir")
+    if [[ -z "$found" ]] || ! dir_agent_ready "$dir"; then
         rm -rf "$dir"
-        log "发布包中没有 pantanal-node-agent"
+        log "发布包中没有能用密钥文件执行 register-node 和 seat 的 pantanal-node-agent"
         return 1
     fi
     dest="${BIN_DIR}/pantanal-node-agent"
