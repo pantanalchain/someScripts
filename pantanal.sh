@@ -1096,12 +1096,13 @@ except Exception:
 }
 
 wait_chain_sync() {
-    local i height syncing remote
+    local height syncing remote last_height=-1 stall_since now
     command -v python3 >/dev/null 2>&1 || {
         log "需要 python3 才能等待同步"
         return 1
     }
-    for i in $(seq 1 180); do
+    stall_since=$(date +%s)
+    while true; do
         height=$(rpc_field eth_blockNumber 2>/dev/null || true)
         syncing=$(rpc_field eth_syncing 2>/dev/null || true)
         if [[ "$height" =~ ^0x[0-9a-fA-F]+$ ]] && (( height > 0 )); then
@@ -1114,11 +1115,18 @@ wait_chain_sync() {
                 log "已同步到区块 ${height}"
                 return 0
             fi
+            if (( height > last_height )); then
+                last_height=$height
+                stall_since=$(date +%s)
+            fi
+        fi
+        now=$(date +%s)
+        if (( now - stall_since >= 600 )); then
+            log "等待同步超时，当前高度 ${height:-未知}"
+            return 1
         fi
         sleep 5
     done
-    log "等待同步超时，当前高度 ${height:-未知}"
-    return 1
 }
 
 node_agent_path() {
