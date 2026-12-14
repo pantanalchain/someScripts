@@ -1364,6 +1364,75 @@ wait_for_seat() {
     return 1
 }
 
+seat_seal_state() {
+    python3 - "http://${HTTP_ADDR}:${HTTP_PORT}" "$1" <<'PY'
+import json, sys, urllib.request
+
+def keccak256(data: bytes) -> bytes:
+    def rot(x, n):
+        return ((x << n) | (x >> (64 - n))) & 0xFFFFFFFFFFFFFFFF
+    rc = [0x0000000000000001,0x0000000000008082,0x800000000000808A,0x8000000080008000,0x000000000000808B,0x0000000080000001,0x8000000080008081,0x8000000000008009,0x000000000000008A,0x0000000000000088,0x0000000080008009,0x000000008000000A,0x000000008000808B,0x800000000000008B,0x8000000000008089,0x8000000000008003,0x8000000000008002,0x8000000000000080,0x000000000000800A,0x800000008000000A,0x8000000080008081,0x8000000000008080,0x0000000080000001,0x8000000080008008]
+    r = [[0,36,3,41,18],[1,44,10,45,2],[62,6,43,15,61],[28,55,25,21,56],[27,20,39,8,14]]
+    st = [0]*25
+    buf = bytearray(data); buf.append(0x01)
+    while len(buf)%136 != 135: buf.append(0)
+    buf.append(0x80)
+    for off in range(0,len(buf),136):
+        for i in range(17):
+            st[i] ^= int.from_bytes(buf[off+i*8:off+i*8+8],'little')
+        for rnd in range(24):
+            c=[st[x]^st[x+5]^st[x+10]^st[x+15]^st[x+20] for x in range(5)]
+            d=[c[(x-1)%5]^rot(c[(x+1)%5],1) for x in range(5)]
+            for i in range(25): st[i]^=d[i%5]
+            b=[0]*25
+            for y in range(5):
+                for x in range(5):
+                    b[y+5*((2*x+3*y)%5)] = rot(st[x+5*y], r[x][y])
+            for y in range(5):
+                for x in range(5):
+                    st[x+5*y] = b[x+5*y] ^ ((~b[(x+1)%5+5*y]) & b[(x+2)%5+5*y])
+            st[0]^=rc[rnd]
+    return b''.join(x.to_bytes(8,'little') for x in st[:4])
+
+def rpc(url, method, params=None):
+    req = urllib.request.Request(url, data=json.dumps({"jsonrpc":"2.0","method":method,"params":params or [],"id":1}).encode(), headers={"Content-Type":"application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=8))["result"]
+
+url, addr = sys.argv[1], sys.argv[2].lower().replace("0x","").rjust(64,"0")
+seat = "0x0000000000000000000000000000000000000700"
+def call(sig):
+    data = "0x" + keccak256(sig.encode()).hex()[:8] + addr
+    return int(rpc(url, "eth_call", [{"to":seat,"data":data},"latest"]), 16)
+print(call("seatSince(address)"), call("lastSealBlock(address)"))
+PY
+}
+
+wait_for_new_seal() {
+    local agent="$1" addr="$2"
+    local status seated since last_seal stall_since now
+    stall_since=$(date +%s)
+    log "节点 ${addr} 已入席，等待本次密封进入主链"
+    while true; do
+        status=$("$agent" -cmd node-status -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE") || return 1
+        seated=$(status_flag "$status" seated)
+        if [[ "$seated" != true ]]; then
+            log "节点 ${addr} 在等待本次密封时已经不在席"
+            return 1
+        fi
+        read -r since last_seal <<<"$(seat_seal_state "$addr" || true)"
+        if [[ "$since" =~ ^[0-9]+$ && "$last_seal" =~ ^[0-9]+$ ]] && (( last_seal > 0 )) && { (( since == 0 )) || (( last_seal >= since )); }; then
+            log "节点 ${addr} 本次密封已进入主链 lastSealBlock ${last_seal}"
+            return 0
+        fi
+        now=$(date +%s)
+        if (( now - stall_since >= 600 )); then
+            log "等待本次密封超时 lastSealBlock ${last_seal:-未知} seatSince ${since:-未知}"
+            return 1
+        fi
+        sleep 5
+    done
+}
+
 join_validator() {
     local agent addr status node_type stake min_hex balance public_ip i seated
     if [[ "$SEALER" != on ]] || ! sealer_key_ok; then
@@ -1375,7 +1444,8 @@ join_validator() {
     status=$("$agent" -cmd node-status -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE") || return 1
     if [[ "$(status_flag "$status" registered)" == true && "$(status_flag "$status" seated)" == true ]]; then
         log "节点 ${addr} 已登记并入席"
-        return 0
+        wait_for_new_seal "$agent" "$addr"
+        return $?
     fi
     node_type="${PANTANAL_NODE_TYPE:-regular}"
     if [[ "$node_type" == super ]]; then
@@ -1413,7 +1483,8 @@ join_validator() {
     fi
     log "申请入席 ${addr}"
     "$agent" -cmd seat -rpc "http://${HTTP_ADDR}:${HTTP_PORT}" -worker-key-file "$SEALER_KEY_FILE" || return 1
-    wait_for_seat "$agent" "$addr"
+    wait_for_seat "$agent" "$addr" || return 1
+    wait_for_new_seal "$agent" "$addr"
 }
 
 ensure_check_scripts() {
@@ -1466,6 +1537,7 @@ clock_ready() {
 }
 
 bring_online() {
+    apply_firewall || true
     ensure_static_peers || return 1
     wait_chain_sync || return 1
     if ! clock_ready; then
@@ -1974,7 +2046,7 @@ PANTANAL_SEALER_ACCOUNT=skip 表示跳过创建账户。已有合法的 sealer.k
 同步节点和归档节点不加载密封密钥。
 节点 RPC 返回 chainId 0x462 之后，脚本探测 node1 至 node21 的 Discovery 应答，经 IPC 静态连接这些 bootnode，并等待本机跟上区块。
 检测脚本在 checks/ 。同目录没有这些文件时，从 GitHub 下载。时钟检查要求本机 NTP 已同步，并且现网块时间与本机相差不超过 10 秒。时钟未通过时不入席。
-出块模式在同步完成且时钟检查通过后，用 sealer.key 调用 pantanal-node-agent 质押并登记节点，再申请入席。默认登记为普通节点，质押 200 万 PAN。PANTANAL_NODE_TYPE=super 时登记为超级节点，质押 500 万 PAN。
+出块模式在同步完成且时钟检查通过后，用 sealer.key 调用 pantanal-node-agent 质押并登记节点，再申请入席。默认登记为普通节点，质押 200 万 PAN。PANTANAL_NODE_TYPE=super 时登记为超级节点，质押 500 万 PAN。入席后等到本次密封的 lastSealBlock 不小于 seatSince。
 私钥只通过密钥文件交给 pantanal-node-agent，不进入命令行。
 
 部署时必须设置手机控制台口令，至少 8 个字符。

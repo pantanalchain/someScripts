@@ -1549,6 +1549,11 @@ run_server_checks() {
     fi
 }
 
+run_ai_install_checks() {
+    ensure_check_scripts || return 1
+    bash "${CHECK_DIR}/run.sh" --fix clock disk ports firewall peers sync ai
+}
+
 repair_ai_if_needed() {
     local gw agent
     gw=$(health_code "$GATEWAY_PORT")
@@ -1571,7 +1576,7 @@ launch_ai() {
         log "AI 服务已在运行 (Gateway PID $(running_pid "$GATEWAY_PID"), Node Agent PID $(running_pid "$AGENT_PID"))"
         register_on_chain || return 1
         finish_public
-        run_server_checks --fix
+        run_ai_install_checks
         return $?
     fi
     if ai_running || running_pid "$GATEWAY_PID" >/dev/null || running_pid "$AGENT_PID" >/dev/null; then
@@ -1593,7 +1598,7 @@ launch_ai() {
     log "RPC: ${RPC_URL}"
     log "日志: ${GATEWAY_LOG} ${AGENT_LOG}"
     finish_public
-    run_server_checks --fix
+    run_ai_install_checks
 }
 
 finish_public() {
