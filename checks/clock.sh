@@ -1,5 +1,5 @@
 #!/bin/bash
-# 检查本机时钟，以及现网块时间是否与本机一致。
+# 检查本机时钟，以及现网 Date、现网块时间是否与本机一致。
 # --fix 只打开本机 NTP 并等待同步，不改现网机器的时钟，也不把本机拨到链上时间。
 
 set -euo pipefail
@@ -44,18 +44,15 @@ ntp_synchronized() {
 }
 
 check_clock() {
-    local now github_ts live_ts skew_github skew_live failed=0
-    now=$(date +%s)
+    local skew_github skew_http skew_live failed=0
     if ntp_synchronized; then
         check_log "PASS clock 本机 NTP 已同步"
     else
         check_log "FAIL clock 本机 NTP 未同步"
         failed=1
     fi
-    if github_ts=$(http_date_unix "https://github.com/"); then
-        now=$(date +%s)
-        skew_github=$(abs_diff "$now" "$github_ts")
-        if (( skew_github <= CLOCK_SKEW_LIMIT )); then
+    if skew_github=$(http_date_skew "https://github.com/"); then
+        if skew_within "$skew_github" "$GITHUB_SKEW_LIMIT"; then
             check_log "PASS clock 本机与 GitHub 相差 ${skew_github} 秒"
         else
             check_log "FAIL clock 本机与 GitHub 相差 ${skew_github} 秒"
@@ -65,10 +62,19 @@ check_clock() {
         check_log "FAIL clock 读不到 GitHub 时间"
         failed=1
     fi
-    if live_ts=$(live_block_timestamp); then
-        now=$(date +%s)
-        skew_live=$(abs_diff "$now" "$live_ts")
-        if (( skew_live <= CLOCK_SKEW_LIMIT )); then
+    if skew_http=$(live_http_worst_skew); then
+        if skew_within "$skew_http" "$LIVE_HTTP_SKEW_LIMIT"; then
+            check_log "PASS clock 本机与现网 Date 相差 ${skew_http} 秒"
+        else
+            check_log "FAIL clock 本机与现网 Date 相差 ${skew_http} 秒。出块机器需要同步系统时钟，否则本机密封块会被当成未来块"
+            failed=1
+        fi
+    else
+        check_log "FAIL clock 读不到现网 Date"
+        failed=1
+    fi
+    if skew_live=$(live_tip_block_skew); then
+        if skew_within "$skew_live" "$LIVE_BLOCK_SKEW_LIMIT"; then
             check_log "PASS clock 本机与现网块时间相差 ${skew_live} 秒"
         else
             check_log "FAIL clock 本机与现网块时间相差 ${skew_live} 秒。出块机器需要同步系统时钟，否则本机密封块会被当成未来块"

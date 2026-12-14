@@ -2045,7 +2045,7 @@ PANTANAL_SEALER_ACCOUNT=skip 表示跳过创建账户。已有合法的 sealer.k
 未跳过且没有可用私钥时，出块模式不启动节点。私钥不进入命令行，也不写入 geth.log。
 同步节点和归档节点不加载密封密钥。
 节点 RPC 返回 chainId 0x462 之后，脚本探测 node1 至 node21 的 Discovery 应答，经 IPC 静态连接这些 bootnode，并等待本机跟上区块。
-检测脚本在 checks/ 。同目录没有这些文件时，从 GitHub 下载。时钟检查要求本机 NTP 已同步，并且现网块时间与本机相差不超过 10 秒。时钟未通过时不入席。
+检测脚本在 checks/ 。同目录没有这些文件时，从 GitHub 下载。时钟检查要求本机 NTP 已同步，现网 HTTP Date 与本机相差不超过 2 秒，现网块时间与本机相差不超过 3 秒。时钟未通过时不入席。
 出块模式在同步完成且时钟检查通过后，用 sealer.key 调用 pantanal-node-agent 质押并登记节点，再申请入席。默认登记为普通节点，质押 200 万 PAN。PANTANAL_NODE_TYPE=super 时登记为超级节点，质押 500 万 PAN。入席后等到本次密封的 lastSealBlock 不小于 seatSince。
 私钥只通过密钥文件交给 pantanal-node-agent，不进入命令行。
 
